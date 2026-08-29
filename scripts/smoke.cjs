@@ -5,6 +5,9 @@
  */
 const { app, BrowserWindow } = require('electron')
 const path = require('node:path')
+const { registerScheme, serve, indexUrl } = require('../electron/serve.cjs')
+
+registerScheme()
 
 const shot = process.argv[2] && !process.argv[2].startsWith('-') ? process.argv[2] : path.join(__dirname, '..', 'smoke.png')
 const errors = []
@@ -22,7 +25,8 @@ app.whenReady().then(async () => {
   })
   win.webContents.on('render-process-gone', (_e, d) => errors.push('render-process-gone: ' + JSON.stringify(d)))
 
-  await win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
+  serve(path.join(__dirname, '..', 'dist'))
+  await win.loadURL(indexUrl)
   await new Promise((r) => setTimeout(r, 3500))
 
   let info = {}
@@ -58,6 +62,13 @@ app.whenReady().then(async () => {
       return { state: m.state, paths: m.paths, level: m.level, rt60: m.rt60, sampleRate: m.sampleRate, ctxState: ctx && ctx.state }
     })()`)
     console.log('AUDIO', JSON.stringify(audio))
+    const track = await win.webContents.executeJavaScript(`(async () => {
+      await window.D3.playTrack('acceleration')
+      await new Promise(r => setTimeout(r, 1200))
+      const m = window.D3.audio.metrics
+      return { file: m.fileName, rays: m.rays, traceMs: m.traceMs, paths: m.paths, rt60: +m.rt60.toFixed(2), level: +m.level.toFixed(1) }
+    })()`)
+    console.log('TRACK', JSON.stringify(track))
     const t1 = await win.webContents.executeJavaScript('window.D3.audio.context.currentTime')
     await new Promise((r) => setTimeout(r, 1000))
     const t2 = await win.webContents.executeJavaScript('window.D3.audio.context.currentTime')

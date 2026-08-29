@@ -1,12 +1,13 @@
 /**
  * Акустическая геометрия сцены: пути звука и их превращение в бинауральные
- * параметры. Считается на главном потоке (несколько десятков путей — копейки),
- * результат уходит и в DSP-воркл, и в визуализацию лучей.
+ * параметры. Считается на главном потоке, результат уходит и в DSP-воркл,
+ * и в визуализацию лучей.
  *
  * Система координат: X — вправо, Y — вверх, Z — на зрителя.
  * Слушатель смотрит в -Z при yaw = 0.
  */
 import { MATERIALS, speedOfSound } from '../state.js'
+import { occlusion } from './geometry.js'
 
 const DEG = Math.PI / 180
 
@@ -14,31 +15,30 @@ const DEG = Math.PI / 180
 export function roomPlanes(room) {
   const hw = room.width / 2, hd = room.depth / 2
   return [
-    { id: 'west',    axis: 'x', value: -hw, normal: [1, 0, 0],  material: room.walls },
-    { id: 'east',    axis: 'x', value: hw,  normal: [-1, 0, 0], material: room.walls },
-    { id: 'north',   axis: 'z', value: -hd, normal: [0, 0, 1],  material: room.walls },
-    { id: 'south',   axis: 'z', value: hd,  normal: [0, 0, -1], material: room.walls },
-    { id: 'floor',   axis: 'y', value: 0,   normal: [0, 1, 0],  material: room.floor },
-    { id: 'ceiling', axis: 'y', value: room.height, normal: [0, -1, 0], material: room.ceiling },
+    { id: 'west', axis: 'x', value: -hw, material: room.walls },
+    { id: 'east', axis: 'x', value: hw, material: room.walls },
+    { id: 'north', axis: 'z', value: -hd, material: room.walls },
+    { id: 'south', axis: 'z', value: hd, material: room.walls },
+    { id: 'floor', axis: 'y', value: 0, material: room.floor },
+    { id: 'ceiling', axis: 'y', value: room.height, material: room.ceiling },
   ]
 }
 
 /**
- * Пути от источника к слушателю: прямой + зеркальные источники первого порядка
- * (и второго, если order = 2). Для прямоугольной комнаты точка отражения
- * зеркального источника всегда лежит внутри стены, поэтому проверка не нужна.
+ * Зеркальные источники: точные ранние отражения от стен комнаты.
+ * Каждый путь проверяется на перекрытие объектами (оба плеча).
+ * Прямой путь считается отдельно в raytracer.directPath.
  */
-export function computePaths(state, order = 1) {
+export function computeImagePaths(state, scene, order = 1) {
   const room = state.room
   const c = speedOfSound(room.temperature)
   const S = [state.source.x, state.source.y, state.source.z]
   const L = [state.listener.x, state.listener.y, state.listener.z]
   const planes = roomPlanes(room)
   const minD = Math.max(0.05, state.audio.minDistance ?? 0.3)
-
   const paths = []
 
-  const push = (pos, reflections, hit) => {
+  const add = (pos, reflections) => {
     const dx = pos[0] - L[0], dy = pos[1] - L[1], dz = pos[2] - L[2]
     const dist = Math.hypot(dx, dy, dz) || 1e-6
     let refl = 1
@@ -48,38 +48,38 @@ export function computePaths(state, order = 1) {
       refl *= Math.sqrt(Math.max(0.02, 1 - a))
       alpha = Math.max(alpha, a)
     }
+    const hit = hitPoint(pos, L, reflections[reflections.length - 1])
+    if (!hit) return
+    // перекрытие объектами: источник → точка отражения → слушатель
+    let block = 0
+    if (scene && scene.objects.length) {
+      block = Math.max(occlusion(scene, S, hit), occlusion(scene, hit, L))
+    }
+    if (block >= 0.999) return
     paths.push({
       order: reflections.length,
-      wall: reflections.length ? reflections[reflections.length - 1].id : null,
+      wall: reflections[reflections.length - 1].id,
       dist,
       delay: dist / c,
-      gain: refl / Math.max(minD, dist),
+      gain: refl * (1 - block) / Math.max(minD, dist),
       alpha,
       hit,
       dir: [dx / dist, dy / dist, dz / dist],
     })
   }
 
-  push(S, [], null)
-
   if (order >= 1) {
-    for (const p of planes) {
-      const img = mirror(S, p)
-      push(img, [p], hitPoint(img, L, p))
-    }
+    for (const p of planes) add(mirror(S, p), [p])
   }
-
   if (order >= 2) {
     for (const p of planes) {
       const img1 = mirror(S, p)
       for (const q of planes) {
         if (q.id === p.id || q.axis === p.axis) continue
-        const img2 = mirror(img1, q)
-        push(img2, [p, q], hitPoint(img2, L, q))
+        add(mirror(img1, q), [p, q])
       }
     }
   }
-
   return { c, paths }
 }
 
@@ -122,42 +122,41 @@ export function toListenerFrame(dir, listener) {
  * Грубая, но правдоподобная модель — частота среза одного полюса.
  */
 export function airCutoff(dist, humidity = 50, temp = 20) {
-  const dry = 1 + (60 - Math.min(90, humidity)) / 100      // сухой воздух глушит ВЧ сильнее
+  const dry = 1 + (60 - Math.min(90, humidity)) / 100
   const k = 0.055 * dry * (1 + Math.max(0, 25 - temp) * 0.004)
   return clamp(20000 / (1 + k * dist * dist * 0.35 + k * dist), 900, 20000)
 }
 
 /**
- * Бинауральные параметры пути: раздельные задержки и АЧХ для ушей.
+ * Бинауральные параметры путей: раздельные задержки и АЧХ для ушей.
  * Модель: сферическая голова (ITD по Вудворту), теневой фильтр по углу к уху,
  * ушная раковина как подвижный вырез для высоты, воздух и материал стены.
+ *
+ * paths — массив { delay, gain, dir, alpha, order, dist? }.
  */
-export function binauralTaps(pathsInfo, state) {
-  const a = Math.max(0.06, state.listener.headSize)   // радиус головы, м
-  const c = pathsInfo.c
+export function binauralTaps(paths, state, c) {
+  const a = Math.max(0.06, state.listener.headSize)
   const au = state.audio
-  const baseDelay = a / c                              // общий сдвиг, чтобы задержки были > 0
-
+  const baseDelay = a / c
   const taps = []
-  for (const path of pathsInfo.paths) {
-    if (path.order > 0 && !au.reflections) continue
 
+  for (const path of paths) {
+    if (path.gain < 1e-5) continue
+    const dist = path.dist ?? path.delay * c
     const d = toListenerFrame(path.dir, state.listener)
-    const az = Math.atan2(d[0], -d[2])                 // 0 — спереди, + — справа
+    const az = Math.atan2(d[0], -d[2])
     const el = Math.asin(clamp(d[1], -1, 1))
     const behind = d[2] > 0
 
-    // --- ITD (модель Вудворта), уменьшается с высотой источника
     const thetaAbs = Math.min(Math.PI / 2, Math.abs(az))
     let itd = (a / c) * (thetaAbs + Math.sin(thetaAbs)) * Math.cos(el)
     if (az < 0) itd = -itd
     if (!au.itd) itd = 0
 
-    let delayL = path.delay + baseDelay + itd / 2
-    let delayR = path.delay + baseDelay - itd / 2
+    const delayL = path.delay + baseDelay + itd / 2
+    const delayR = path.delay + baseDelay - itd / 2
 
-    // --- затенение головой: скалярное произведение с осью уха
-    const shadowR = clamp((1 + d[0]) / 2, 0, 1)         // правое ухо смотрит в +X
+    const shadowR = clamp((1 + d[0]) / 2, 0, 1)
     const shadowL = clamp((1 - d[0]) / 2, 0, 1)
 
     let gainL = path.gain
@@ -172,21 +171,20 @@ export function binauralTaps(pathsInfo, state) {
       cutR = Math.min(cutR, 1400 + 17000 * Math.pow(shadowR, 1.6))
     }
 
-    // --- источник сзади: спектр глуше (эффект ушной раковины)
     if (behind && au.pinna) {
       const back = Math.min(1, d[2])
       cutL = Math.min(cutL, 20000 - 11000 * back)
       cutR = Math.min(cutR, 20000 - 11000 * back)
     }
 
-    // --- воздух и материал стены
     if (au.air) {
-      const fAir = airCutoff(path.dist, state.room.humidity, state.room.temperature)
+      const fAir = airCutoff(dist, state.room.humidity, state.room.temperature)
       cutL = harmonic(cutL, fAir)
       cutR = harmonic(cutR, fAir)
     }
+
     if (path.order > 0) {
-      const fMat = 18000 - 15000 * path.alpha
+      const fMat = 18000 - 15000 * (path.alpha || 0)
       cutL = harmonic(cutL, fMat)
       cutR = harmonic(cutR, fMat)
       const g = au.reflectionGain
@@ -194,13 +192,14 @@ export function binauralTaps(pathsInfo, state) {
       gainR *= g
     }
 
+    const isDirect = path.order === 0
     taps.push({
       dl: delayL, dr: delayR,
       gl: gainL, gr: gainR,
       fl: cutL, fr: cutR,
-      // вырез ушной раковины (только прямой путь): 6…11 кГц по высоте
-      notch: path.order === 0 && au.pinna ? clamp(7600 + 3600 * Math.sin(el), 4500, 12000) : 0,
-      notchDb: path.order === 0 && au.pinna ? -9 - 4 * Math.cos(el) : 0,
+      notch: isDirect && au.pinna ? clamp(7600 + 3600 * Math.sin(el), 4500, 12000) : 0,
+      notchDb: isDirect && au.pinna ? -9 - 4 * Math.cos(el) : 0,
+      order: path.order,
       path,
     })
   }
@@ -222,7 +221,6 @@ export function reverbSend(state) {
     (MATERIALS[r.ceiling]?.alpha ?? 0.1) * r.width * r.depth
   ) / S
   const A = Math.max(1e-3, S * aMean)
-  // R = A/(1-a) — «room constant»; уровень диффузного поля ~ sqrt(4/R)
   const R = A / Math.max(0.02, 1 - aMean)
   const level = Math.sqrt(4 / R)
   return { level: clamp(level * 1.6, 0.02, 1.2), V, S, meanFreePath: (4 * V) / S }

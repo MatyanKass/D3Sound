@@ -5,6 +5,9 @@
  * Запуск: node scripts/dsp-test.mjs
  */
 import { readFileSync } from 'node:fs'
+import { DEFAULT_STATE, sabineRT60 } from '../src/state.js'
+import { buildAcousticScene } from '../src/audio/geometry.js'
+import { traceScene, directPath } from '../src/audio/raytracer.js'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
@@ -169,10 +172,57 @@ function testDecay(rt60Target = 1.3, damping = 0.5, seconds = 5) {
   return { test: 'decay', rt60Target, damping, rt60Estimate: rt60 ? +rt60.toFixed(2) : null, peak: +peakOf(ir).toFixed(4) }
 }
 
-const results = [testSpatializer(), testReverb(), testDecay(1.3, 0.5), testDecay(0.4, 0.2), testDecay(3.0, 0.8)]
+/** Трассировка: energy > 0, конечные значения, разумный RT60, влияние объектов. */
+function testRaytracer(rays = 256) {
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.source = { ...state.source, x: 2, y: 1.4, z: -2.5 }
+  state.listener = { ...state.listener, x: 0, y: 1.6, z: 2.5 }
+  const c = 343.2
+  const S = [state.source.x, state.source.y, state.source.z]
+  const L = [state.listener.x, state.listener.y, state.listener.z]
+
+  const empty = buildAcousticScene(state)
+  const openTrace = traceScene(empty, S, L, c, { rays, seed: 7 })
+  const openDirect = directPath(empty, S, L, c, 0.3)
+
+  // большая стена между источником и слушателем
+  state.objects = [{
+    id: 'wall', type: 'box', name: 'wall', visible: true,
+    pos: { x: 1, y: 1.5, z: 0 }, rot: { x: 0, y: 0, z: 0 },
+    size: { x: 4, y: 3, z: 0.3 }, color: '#888', material: 'concrete', opacity: 1,
+  }]
+  const blocked = buildAcousticScene(state)
+  const blockedTrace = traceScene(blocked, S, L, c, { rays, seed: 7 })
+  const blockedDirect = directPath(blocked, S, L, c, 0.3)
+
+  const bad = openTrace.taps.some((t) => !Number.isFinite(t.gain) || !Number.isFinite(t.delay) || t.gain < 0)
+  const energy = (t) => t.taps.reduce((a, x) => a + x.gain * x.gain, 0)
+
+  return {
+    test: 'raytracer',
+    rays,
+    ms: openTrace.stats.ms,
+    taps: openTrace.taps.length,
+    deposits: openTrace.stats.deposits,
+    rt60Rays: openTrace.late.rt60 ? +openTrace.late.rt60.toFixed(2) : null,
+    rt60Sabine: +sabineRT60(state.room).toFixed(2),
+    directOpen: +openDirect.gain.toFixed(4),
+    directBlocked: +blockedDirect.gain.toFixed(4),
+    occlusion: +blockedDirect.occlusion.toFixed(2),
+    energyOpen: +energy(openTrace).toFixed(5),
+    energyBlocked: +energy(blockedTrace).toFixed(5),
+    badTaps: bad,
+  }
+}
+
+const results = [
+  testSpatializer(), testReverb(),
+  testDecay(1.3, 0.5), testDecay(0.4, 0.2), testDecay(3.0, 0.8),
+  testRaytracer(128), testRaytracer(256), testRaytracer(512),
+]
 console.log(JSON.stringify(results, null, 2))
 const failed = JSON.stringify(results).includes('"nan":') && results.some((r) => JSON.stringify(r).match(/"nan":[1-9]/))
-const diverged = results.some((r) => r.firstBadBlock >= 0)
+const diverged = results.some((r) => r.firstBadBlock >= 0) || results.some((r) => r.badTaps)
 if (failed || diverged) {
   console.error('DSP TEST: провал')
   process.exit(1)

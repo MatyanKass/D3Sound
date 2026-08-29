@@ -5,6 +5,7 @@ import {
 } from '../state.js'
 import { folder, slider, select, toggle, color, text, buttons, note, el, refreshAll, group, disposeGroup } from './controls.js'
 import { SIGNALS } from '../audio/signals.js'
+import { TRACKS } from '../audio/tracks.js'
 
 const materialOptions = Object.fromEntries(Object.entries(MATERIALS).map(([k, m]) => [k, `${m.label} · α=${m.alpha}`]))
 
@@ -192,6 +193,36 @@ export function buildPanel(root, api) {
     { label: 'В центр', onClick: () => { patch({ 'listener.x': 0, 'listener.z': 0 }); refreshAll() } },
   ])
 
+  /* ------------------------- движение ------------------------- */
+  const move = folder(root, 'Движение по комнате', '🚶', true)
+  const modeRow = el('div', 'btn-group', move)
+  const MODES = [['orbit', 'Орбита', '🛰️'], ['walk', 'Ходьба', '🚶'], ['drone', 'Дрон', '🛸']]
+  const modeButtons = {}
+  for (const [id, label, icon] of MODES) {
+    const btn = el('button', 'btn', modeRow)
+    btn.innerHTML = icon + ' ' + label
+    btn.onclick = () => { api.setMoveMode(id); refreshMovement(); if (id !== 'orbit') api.requestLock() }
+    modeButtons[id] = btn
+  }
+  const moveNote = note(move, '')
+  function refreshMovement() {
+    const mode = get('movement.mode')
+    for (const [id, btn] of Object.entries(modeButtons)) btn.classList.toggle('btn--accent', id === mode)
+    moveNote.innerHTML = mode === 'orbit'
+      ? 'Камера вокруг сцены. <b>M</b> — сменить режим.'
+      : mode === 'walk'
+        ? '<b>WASD</b> — идти, мышь — обзор, <b>Shift</b> — бег, <b>Esc</b> — выйти из захвата. Клик по сцене — снова захватить.'
+        : '<b>WASD</b> — лететь туда, куда смотришь, <b>Space</b>/<b>C</b> — вверх и вниз, <b>Shift</b> — быстрее, <b>Esc</b> — выйти.'
+  }
+  slider(move, { label: 'Шаг, м/с', path: 'movement.walkSpeed', min: 0.5, max: 4, step: 0.1 })
+  slider(move, { label: 'Бег, м/с', path: 'movement.runSpeed', min: 1, max: 8, step: 0.1 })
+  slider(move, { label: 'Дрон, м/с', path: 'movement.droneSpeed', min: 0.4, max: 6, step: 0.1 })
+  slider(move, { label: 'Чувств. мыши', path: 'movement.sensitivity', min: 0.02, max: 0.5, step: 0.01 })
+  slider(move, { label: 'Высота глаз, м', path: 'movement.eyeHeight', min: 0.4, max: 2.2, step: 0.05 })
+  toggle(move, { label: 'Покачивание', path: 'movement.headBob' })
+  toggle(move, { label: 'Не сквозь объекты', path: 'movement.collide' })
+  refreshMovement()
+
   /* ------------------------- визуал ------------------------- */
   const vis = folder(root, 'Визуал', '🎨', false)
   select(vis, { label: 'Освещение', path: 'visual.light', options: LIGHT_PRESETS })
@@ -199,7 +230,8 @@ export function buildPanel(root, api) {
   toggle(vis, { label: 'Сетка пола', path: 'visual.grid' })
   toggle(vis, { label: 'Оси координат', path: 'visual.axes' })
   toggle(vis, { label: 'Связь и проекции', path: 'visual.link' })
-  toggle(vis, { label: 'Лучи отражений', path: 'visual.rays' })
+  toggle(vis, { label: 'Зеркальные лучи', path: 'visual.rays' })
+  toggle(vis, { label: 'Лучи трассировки', path: 'visual.rayPaths' })
   toggle(vis, { label: 'Подписи', path: 'visual.labels' })
   toggle(vis, { label: 'Тени', path: 'visual.shadows' })
   toggle(vis, { label: 'Туман', path: 'visual.fog' })
@@ -226,7 +258,24 @@ export function buildPanel(root, api) {
   slider(aud, { label: 'Громкость', path: 'audio.master', min: 0, max: 1, step: 0.01 })
   select(aud, { label: 'Сигнал', path: 'audio.signal', options: SIGNALS, onChange: (v) => api.setSignal(v) })
   slider(aud, { label: 'Частота, Гц', path: 'audio.freq', min: 40, max: 4000, step: 1, onChange: () => api.setSignal(get('audio.signal')) })
-  buttons(aud, [{ label: 'Загрузить файл…', onClick: () => api.pickFile() }])
+  buttons(aud, [{ label: 'Загрузить свой файл…', onClick: () => api.pickFile() }])
+
+  el('div', null, aud).innerHTML = '<p class="note" style="margin:4px 0 2px">Встроенные треки (Portal / Portal Stories: Mel):</p>'
+  const trackGrid = el('div', 'btn-group btn-group--wrap', aud)
+  const trackButtons = {}
+  for (const t of TRACKS) {
+    const btn = el('button', 'btn btn--icon', trackGrid)
+    btn.innerHTML = `${t.icon}<span>${t.name}</span>`
+    btn.title = t.album + ' — ' + t.name
+    btn.onclick = () => { api.playTrack(t.id); refreshTracks() }
+    trackButtons[t.id] = btn
+  }
+  function refreshTracks() {
+    const cur = get('audio.track')
+    const playing = get('audio.signal') === 'file'
+    for (const [id, btn] of Object.entries(trackButtons)) btn.classList.toggle('btn--accent', playing && id === cur)
+  }
+  refreshTracks()
 
   const phys = folder(root, 'Физика звука', '🌐', true)
   toggle(phys, { label: 'ITD (задержка)', path: 'audio.itd' })
@@ -237,11 +286,18 @@ export function buildPanel(root, api) {
   toggle(phys, { label: 'Ранние отражения', path: 'audio.reflections' })
   select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (30 путей)' }, onChange: (v) => set('audio.order', Number(v)) })
   slider(phys, { label: 'Уровень отраж.', path: 'audio.reflectionGain', min: 0, max: 2, step: 0.01 })
+  slider(phys, { label: 'Доплер ×', path: 'audio.dopplerAmount', min: 0, max: 4, step: 0.05 })
+  toggle(phys, { label: 'Трассировка лучей', path: 'audio.rays' })
+  slider(phys, { label: 'Лучей', path: 'audio.rayCount', min: 32, max: 1024, step: 32 })
+  slider(phys, { label: 'Отскоков', path: 'audio.rayOrder', min: 1, max: 16, step: 1 })
+  slider(phys, { label: 'Рассеяние', path: 'audio.scatter', min: 0, max: 1, step: 0.01 })
+  slider(phys, { label: 'Приёмник, м', path: 'audio.receiver', min: 0.1, max: 1.5, step: 0.05 })
+  slider(phys, { label: 'Пересчёт, Гц', path: 'audio.traceHz', min: 1, max: 60, step: 1 })
   toggle(phys, { label: 'Реверберация', path: 'audio.reverb' })
   slider(phys, { label: 'Кол-во реверба', path: 'audio.reverbMix', min: 0, max: 2, step: 0.01 })
   slider(phys, { label: 'Демпфирование', path: 'audio.damping', min: 0, max: 1, step: 0.01 })
   slider(phys, { label: 'Мин. дистанция', path: 'audio.minDistance', min: 0.05, max: 2, step: 0.05 })
-  note(phys, 'RT60 и предзадержка берутся из объёма комнаты и поглощения материалов — меняйте материалы стен и слушайте разницу.')
+  note(phys, 'Прямой путь и зеркальные отражения считаются каждый кадр, диффузное поле — трассировкой лучей: они отражаются от стен и расставленных объектов, а RT60 берётся из реальной кривой затухания энергии.')
 
   /* ------------------------- сцена ------------------------- */
   const scene = folder(root, 'Сцена', '💾', false)
@@ -259,7 +315,7 @@ export function buildPanel(root, api) {
   note(scene, 'Сцена — обычный JSON: комната, объекты, координаты и параметры аудио.')
 
   rebuildObjects()
-  return { rebuildObjects }
+  return { rebuildObjects, refreshMovement, refreshTracks }
 }
 
 function halfBounds(dim) {

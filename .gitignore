@@ -9,3 +9,4 @@ dist/
 *.7z
 release/
 build/
+musicRef/

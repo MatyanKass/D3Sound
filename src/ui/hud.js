@@ -23,6 +23,8 @@ export function createHUD(root) {
     <h2>Движок</h2>
     <div class="hud__row"><span>Состояние</span><b data-k="eng">—</b></div>
     <div class="hud__row"><span>Путей звука</span><b data-k="paths">—</b></div>
+    <div class="hud__row"><span>Лучей / мс</span><b data-k="rays">—</b></div>
+    <div class="hud__row"><span>Перекрытие</span><b data-k="occ">—</b></div>
     <div class="hud__row"><span>Доплер</span><b data-k="dop">—</b></div>
     <div class="hud__row"><span>Латентность</span><b data-k="lat">—</b></div>
     <div class="hud__row"><span>Уровень</span><b data-k="lvl">—</b></div>
@@ -64,11 +66,14 @@ export function createHUD(root) {
     const vol = r.width * r.depth * r.height
     out.vol.textContent = vol.toFixed(1) + ' м³'
     out.rt60.textContent = sabineRT60(r).toFixed(2) + ' с'
+    if (metrics && metrics.rt60Rays) out.rt60.textContent += ' → ' + metrics.rt60.toFixed(2)
     out.c.textContent = c.toFixed(1) + ' м/с'
     out.modes.textContent = roomModes(r, 3).map((m) => m.f.toFixed(0)).join(' / ') + ' Гц'
     if (metrics) {
       out.eng.textContent = metrics.state
       out.paths.textContent = metrics.paths ? String(metrics.paths) : '—'
+      out.rays.textContent = metrics.rays ? metrics.rays + ' / ' + metrics.traceMs + ' мс' : '—'
+      out.occ.textContent = metrics.occlusion ? Math.round(metrics.occlusion * 100) + ' %' : 'нет'
       out.dop.textContent = Math.abs(metrics.doppler) < 0.5 ? '0 ц' : metrics.doppler.toFixed(0) + ' ц'
       out.lat.textContent = metrics.latency ? metrics.latency.toFixed(1) + ' мс' : '—'
       out.lvl.textContent = metrics.level > -119 ? metrics.level.toFixed(1) + ' дБ' : '—'

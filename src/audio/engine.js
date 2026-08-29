@@ -1,23 +1,28 @@
 /**
- * D3Sound Engine v1 — собственный движок объёмного звука.
+ * D3Sound Engine v2 — собственный движок объёмного звука с трассировкой лучей.
  *
  * Граф:
- *   сигнал → [d3-spatializer] ─ выход 0 (стерео: прямой + ранние отражения) → сухая шина
+ *   сигнал → [d3-spatializer] ─ выход 0 (стерео: прямой + отражения) → сухая шина
  *                             └ выход 1 (моно посыл) → [d3-reverb] → мокрая шина
  *   шины → мастер → лимитер → выход
  *
- * Вся пространственная обработка своя: дробные линии задержки на каждое ухо
- * (ITD и доплер), теневой фильтр головы, вырез ушной раковины по высоте,
- * воздушное поглощение, зеркальные источники по геометрии комнаты,
- * FDN-реверберация с RT60 из материалов комнаты.
+ * Поле отражений собирается из трёх источников:
+ *   1) прямой путь — каждый кадр, с проверкой перекрытия объектами;
+ *   2) зеркальные источники 1–2 порядка — каждый кадр, точные задержки (доплер);
+ *   3) трассировка 128–512 лучей — фоново, даёт диффузное поле, влияние объектов
+ *      и честный RT60 из кривой затухания энергии.
  */
 import spatializerSrc from './worklets/spatializer.js?raw'
 import reverbSrc from './worklets/reverb.js?raw'
-import { computePaths, binauralTaps, reverbSend } from './physics.js'
+import { computeImagePaths, binauralTaps, reverbSend } from './physics.js'
+import { buildAcousticScene } from './geometry.js'
+import { traceScene, directPath } from './raytracer.js'
 import { sabineRT60, speedOfSound } from '../state.js'
 import { createSignalNode, decodeFile } from './signals.js'
+import { trackUrl } from './tracks.js'
 
 const LINE_RATIOS = [1.0, 1.21, 1.47, 1.73, 2.03, 2.29, 2.61, 2.93]
+const MAX_TAPS = 64
 
 export function createEngine() {
   let ctx = null
@@ -35,10 +40,26 @@ export function createEngine() {
   let ready = false
   let starting = false
 
-  let lastDelay = null
+  // геометрия и трассировка
+  let scene = null
+  let sceneDirty = true
+  let trace = null
+  let traceAcc = 0
+  let traceSeed = 1
+  let lastTracePos = null
+
+  // доплер
+  const baselines = new Map()
   let doppler = 0
-  let metrics = { paths: 0, doppler: 0, rt60: 0, latency: 0, level: -120, state: 'off', sampleRate: 0, fileName: null }
-  let lastPaths = []
+  let lastDirectDelay = null
+
+  const trackCache = new Map()
+  let metrics = {
+    paths: 0, doppler: 0, rt60: 0, latency: 0, level: -120,
+    state: 'выкл', sampleRate: 0, fileName: null, rays: 0, traceMs: 0, occlusion: 0,
+  }
+  let lastImagePaths = []
+  let lastSamples = []
 
   async function ensure(state) {
     if (ready || starting) return ready
@@ -76,12 +97,12 @@ export function createEngine() {
       limiter.attack.value = 0.003
       limiter.release.value = 0.15
 
-      spat.connect(dry, 0).connect(master)
-      spat.connect(reverb, 1).connect(wet).connect(master)
       analyser = ctx.createAnalyser()
       analyser.fftSize = 1024
       levelBuf = new Float32Array(analyser.fftSize)
 
+      spat.connect(dry, 0).connect(master)
+      spat.connect(reverb, 1).connect(wet).connect(master)
       master.connect(limiter).connect(ctx.destination)
       limiter.connect(analyser)
 
@@ -89,14 +110,13 @@ export function createEngine() {
       ready = true
     } catch (e) {
       console.error('[d3sound] не удалось запустить движок:', e)
-      metrics.state = 'error: ' + e.message
+      metrics.state = 'ошибка: ' + e.message
     } finally {
       starting = false
     }
     return ready
   }
 
-  /** Пересоздать источник сигнала. */
   function setSignal(type, state) {
     if (!ctx) return
     if (signal) { signal.stop(); signal = null }
@@ -108,36 +128,116 @@ export function createEngine() {
     signal.node.connect(spat)
   }
 
-  /** Загрузить пользовательский файл и переключиться на него. */
   async function loadFile(file, state) {
     await ensure(state)
     if (!ctx) return null
     fileBuffer = await decodeFile(ctx, file)
     fileName = file.name
-    metrics.fileName = fileName
     setSignal('file', state)
     return { name: fileName, duration: fileBuffer.duration }
+  }
+
+  /** Встроенный трек: качаем, декодируем, ставим как сигнал. */
+  async function loadTrack(track, state) {
+    await ensure(state)
+    if (!ctx) return null
+    let buffer = trackCache.get(track.id)
+    if (!buffer) {
+      const res = await fetch(trackUrl(track.id))
+      if (!res.ok) throw new Error('не найден файл трека: ' + track.id)
+      buffer = await ctx.decodeAudioData(await res.arrayBuffer())
+      trackCache.set(track.id, buffer)
+    }
+    fileBuffer = buffer
+    fileName = track.name
+    setSignal('file', state)
+    return { name: track.name, duration: buffer.duration }
+  }
+
+  /** Комната или объекты изменились — пересобрать геометрию для трассировки. */
+  function invalidateGeometry() { sceneDirty = true }
+
+  function ensureScene(state) {
+    if (sceneDirty || !scene) {
+      scene = buildAcousticScene(state)
+      sceneDirty = false
+      trace = null
+    }
+    return scene
   }
 
   /** Кадровое обновление: геометрия → параметры DSP. */
   function tick(dt, state) {
     const au = state.audio
+    ensureScene(state)
 
     if (!au.enabled) {
-      if (master) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
-      metrics.state = ready ? 'выключен' : 'off'
+      if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
+      metrics.state = ready ? 'выключен' : 'выкл'
       metrics.paths = 0
-      lastPaths = []
+      lastImagePaths = []
       return metrics
     }
 
     if (!ready) { ensure(state); return metrics }
     if (ctx.state === 'suspended') ctx.resume()
 
-    // --- геометрия путей
-    const info = computePaths(state, au.reflections ? (au.order || 1) : 0)
-    const taps = binauralTaps(info, state)
-    lastPaths = info.paths
+    const c = speedOfSound(state.room.temperature)
+    const S = [state.source.x, state.source.y, state.source.z]
+    const L = [state.listener.x, state.listener.y, state.listener.z]
+
+    /* --- 1. прямой путь --- */
+    const direct = directPath(scene, S, L, c, au.minDistance)
+    const paths = [{
+      order: 0, delay: direct.delay, dist: direct.dist,
+      gain: direct.gain, dir: direct.dir, alpha: 0,
+    }]
+
+    /* --- 2. зеркальные источники --- */
+    if (au.reflections) {
+      const img = computeImagePaths(state, scene, au.order || 1)
+      lastImagePaths = img.paths
+      for (const p of img.paths) paths.push(p)
+    } else {
+      lastImagePaths = []
+    }
+
+    /* --- 3. трассировка лучей (фоново, по таймеру) --- */
+    if (au.rays) {
+      traceAcc += dt
+      const period = 1 / Math.max(1, au.traceHz || 12)
+      const moved = !lastTracePos || dist2(lastTracePos.L, L) > 0.0025 || dist2(lastTracePos.S, S) > 0.0025
+      if (!trace || (traceAcc >= period && moved)) {
+        traceAcc = 0
+        lastTracePos = { L: [...L], S: [...S] }
+        trace = traceScene(scene, S, L, c, {
+          rays: au.rayCount,
+          order: au.rayOrder,
+          scatter: au.scatter,
+          receiver: au.receiver,
+          minOrder: au.reflections ? 2 : 1,
+          seed: traceSeed++,
+        })
+        lastSamples = trace.samples
+      }
+      if (trace) {
+        for (const t of trace.taps) {
+          paths.push({ order: 2, delay: t.delay, gain: t.gain * (au.reflectionGain || 1), dir: t.dir, alpha: t.alpha })
+        }
+      }
+    } else {
+      trace = null
+      lastSamples = []
+    }
+
+    /* --- 4. бинауральные отводы --- */
+    let taps = binauralTaps(paths, state, c)
+    applyDoppler(taps, au, dt)
+    if (taps.length > MAX_TAPS) {
+      const head = taps[0]
+      const rest = taps.slice(1).sort((a, b) => (b.gl + b.gr) - (a.gl + a.gr)).slice(0, MAX_TAPS - 1)
+      taps = [head, ...rest]
+    }
 
     spat.port.postMessage({
       type: 'taps',
@@ -146,10 +246,11 @@ export function createEngine() {
       doppler: !!au.doppler,
     })
 
-    // --- реверберация из геометрии и материалов
-    const rt60 = Math.max(0.08, sabineRT60(state.room))
+    /* --- 5. поздняя реверберация --- */
+    const rt60Sabine = Math.max(0.08, sabineRT60(state.room))
+    const rt60Rays = (trace && trace.late.rt60) || null
+    const rt60 = clamp(rt60Rays || rt60Sabine, 0.06, 12)
     const send = reverbSend(state)
-    const c = speedOfSound(state.room.temperature)
     const base = Math.max(0.004, send.meanFreePath / c) * ctx.sampleRate
     const delays = LINE_RATIOS.map((r, i) => Math.round(base * r) + i * 7 + 11)
     reverb.port.postMessage({
@@ -165,14 +266,12 @@ export function createEngine() {
     wet.gain.setTargetAtTime(au.reverb ? 1 : 0, ctx.currentTime, 0.05)
     master.gain.setTargetAtTime(au.master * state.source.gain, ctx.currentTime, 0.03)
 
-    // --- метрики
-    const direct = info.paths[0]
-    if (direct && dt > 0) {
-      const rate = lastDelay === null ? 0 : (direct.delay - lastDelay) / dt
-      lastDelay = direct.delay
-      const ratio = 1 / (1 + Math.max(-0.9, Math.min(0.9, rate)))
-      const cents = 1200 * Math.log2(ratio)
-      doppler += (cents - doppler) * 0.25
+    /* --- метрики --- */
+    if (dt > 0) {
+      const rate = lastDirectDelay === null ? 0 : (direct.delay - lastDirectDelay) / dt
+      lastDirectDelay = direct.delay
+      const ratio = 1 / (1 + clamp(rate * (au.dopplerAmount ?? 1), -0.9, 0.9))
+      doppler += (1200 * Math.log2(ratio) - doppler) * 0.25
     }
 
     let level = -120
@@ -186,15 +285,43 @@ export function createEngine() {
 
     metrics = {
       paths: taps.length,
-      level,
       doppler: au.doppler ? doppler : 0,
       rt60,
+      rt60Rays,
       latency: (ctx.baseLatency || 0) * 1000,
+      level,
       state: 'работает',
       sampleRate: ctx.sampleRate,
       fileName,
+      rays: trace ? trace.stats.rays : 0,
+      traceMs: trace ? trace.stats.ms : 0,
+      traceTaps: trace ? trace.taps.length : 0,
+      occlusion: direct.occlusion,
     }
     return metrics
+  }
+
+  /**
+   * Усиление доплера. Медленная «база» следует за задержкой, отклонение от неё
+   * (быстрое движение) умножается на коэффициент — при 1.0 физика честная.
+   */
+  function applyDoppler(taps, au, dt) {
+    if (!au.doppler) { baselines.clear(); return }
+    const amount = au.dopplerAmount ?? 1
+    if (amount === 1) return
+    const k = Math.min(1, dt / 0.35)
+    for (let i = 0; i < taps.length; i++) {
+      const t = taps[i]
+      if (t.order > 1) continue      // диффузные отводы не двигаем
+      const mid = (t.dl + t.dr) / 2
+      let base = baselines.get(i)
+      if (base === undefined || Math.abs(base - mid) > 0.25) base = mid
+      base += (mid - base) * k
+      baselines.set(i, base)
+      const shift = (mid - base) * (amount - 1)
+      t.dl = Math.max(0.00005, t.dl + shift)
+      t.dr = Math.max(0.00005, t.dr + shift)
+    }
   }
 
   function stop() {
@@ -205,15 +332,25 @@ export function createEngine() {
     tick,
     stop,
     loadFile,
+    loadTrack,
+    invalidateGeometry,
     setSignal: (type, state) => { if (ready) setSignal(type, state) },
-    get paths() { return lastPaths },
+    get imagePaths() { return lastImagePaths },
+    get raySamples() { return lastSamples },
     get metrics() { return metrics },
     get context() { return ctx },
     get nodes() { return { spat, reverb, dry, wet, master, limiter, signal } },
   }
 }
 
-/** AudioWorklet грузим из blob: так работает и в dev, и в упакованном file://. */
+function dist2(a, b) {
+  const dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2]
+  return dx * dx + dy * dy + dz * dz
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v }
+
+/** AudioWorklet грузим из blob: так работает и в dev, и в упакованном приложении. */
 async function addModuleFromSource(ctx, source) {
   const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
   try {
@@ -243,7 +380,6 @@ export async function selfTest(custom) {
     channelCount: 1, channelCountMode: 'explicit',
   })
 
-  // источник: белый шум
   const buf = off.createBuffer(1, fs, fs)
   const d = buf.getChannelData(0)
   for (let i = 0; i < fs; i++) d[i] = Math.random() * 2 - 1
@@ -258,7 +394,6 @@ export async function selfTest(custom) {
   spat.connect(off.destination, 0)
   spat.connect(rev, 1).connect(wetGain).connect(off.destination)
 
-  // источник справа: правое ухо громче и раньше
   spat.port.postMessage(custom || {
     type: 'taps',
     taps: [{ dl: 0.0035, dr: 0.0028, gl: 0.35, gr: 1.0, fl: 3000, fr: 18000, notch: 0, notchDb: 0 }],

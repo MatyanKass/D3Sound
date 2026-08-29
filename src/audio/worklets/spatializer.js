@@ -13,7 +13,7 @@
  * Файл не имеет импортов: он грузится как модуль AudioWorklet.
  */
 
-const MAX_TAPS = 40
+const MAX_TAPS = 64
 const TWO_PI = Math.PI * 2
 
 class SpatializerProcessor extends AudioWorkletProcessor {
@@ -50,7 +50,7 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     // сглаживание (постоянные времени)
     this.kGain = 1 - Math.exp(-1 / (0.006 * this.fs))
     this.kDelayFast = 1 - Math.exp(-1 / (0.0015 * this.fs))
-    this.kDelaySlow = 1 - Math.exp(-1 / (0.030 * this.fs))
+    this.kDelaySlow = 1 - Math.exp(-1 / (0.008 * this.fs))
     this.kDelay = this.kDelaySlow
     this.kBlock = 0.25
 

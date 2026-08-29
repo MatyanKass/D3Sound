@@ -65,6 +65,7 @@ export const DEFAULT_STATE = {
   visual: {
     grid: true,
     rays: true,
+    rayPaths: true,
     axes: false,
     walls: true,
     link: true,
@@ -99,6 +100,24 @@ export const DEFAULT_STATE = {
     reverbMix: 1.0,
     damping: 0.5,        // демпфирование ВЧ в хвосте
     minDistance: 0.3,    // ближе этого расстояния громкость не растёт
+    dopplerAmount: 1.0,  // 1 — честная физика, больше — утрированный эффект
+    rays: true,          // трассировка лучей (диффузное поле + влияние объектов)
+    rayCount: 256,       // сколько лучей выпускать за прогон
+    rayOrder: 12,        // максимум отражений на луч
+    scatter: 0.3,        // доля диффузного рассеяния при отражении
+    receiver: 0.4,       // радиус приёмника, м
+    traceHz: 12,         // как часто пересчитывать трассировку
+    track: null,         // id встроенного трека
+  },
+  movement: {
+    mode: 'orbit',       // orbit | walk | drone
+    walkSpeed: 1.6,
+    runSpeed: 3.6,
+    droneSpeed: 2.2,
+    sensitivity: 0.14,
+    eyeHeight: 1.65,
+    headBob: true,
+    collide: true,
   },
 }
 

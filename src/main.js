@@ -4,11 +4,15 @@ import { Room } from './scene/room.js'
 import { Objects } from './scene/objects.js'
 import { SourceActor, ListenerActor, LinkLine, SelectionRing } from './scene/actors.js'
 import { Rays } from './scene/rays.js'
+import { createController } from './scene/controller.js'
 import { buildPanel } from './ui/panel.js'
 import { refreshAll } from './ui/controls.js'
 import { createHUD } from './ui/hud.js'
 import { createEngine, selfTest } from './audio/engine.js'
-import { computePaths, binauralTaps } from './audio/physics.js'
+import { computeImagePaths, binauralTaps } from './audio/physics.js'
+import { TRACKS, trackById } from './audio/tracks.js'
+import { buildAcousticScene } from './audio/geometry.js'
+import { traceScene } from './audio/raytracer.js'
 import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex } from './state.js'
 
 const canvas = document.getElementById('viewport')
@@ -23,6 +27,16 @@ const link = new LinkLine(view.scene)
 const ring = new SelectionRing(view.scene)
 const rays = new Rays(view.scene)
 const hud = createHUD(document.getElementById('hud'))
+const controller = createController(view, {
+  getState,
+  patch,
+  onModeChange: (mode) => {
+    listener.group.visible = mode === 'orbit'
+    if (mode !== 'orbit') { selectTarget(null); toast(mode === 'walk' ? 'Ходьба: WASD, мышь — обзор, Shift — бег, Esc — выйти' : 'Дрон: WASD, Space/C — вверх-вниз, мышь — обзор, Esc — выйти') }
+    if (panel) { panel.refreshMovement(); refreshAll() }
+  },
+  onLockChange: (locked) => { if (!locked) hint.textContent = HINT_DEFAULT },
+})
 const audio = createEngine()
 
 /* ------------------------------------------------------------------ */
@@ -83,9 +97,10 @@ const round = (v) => Math.round(v * 1000) / 1000
 
 subscribe((path) => {
   if (path === '*') { applyAll(); panel?.rebuildObjects(); refreshAll(); return }
-  if (path === 'objects') { objects.sync(state()); syncSelection(); panel?.rebuildObjects(); return }
-  if (path.startsWith('objects.')) { objects.sync(state()); syncSelection(); return }
-  if (path.startsWith('room.')) { applyRoom(); applyActors(); return }
+  if (path === 'objects') { objects.sync(state()); syncSelection(); audio.invalidateGeometry(); controller.invalidate(); panel?.rebuildObjects(); return }
+  if (path.startsWith('objects.')) { objects.sync(state()); syncSelection(); audio.invalidateGeometry(); controller.invalidate(); return }
+  if (path === 'movement.mode') { controller.setMode(state().movement.mode); return }
+  if (path.startsWith('room.')) { applyRoom(); applyActors(); audio.invalidateGeometry(); controller.invalidate(); return }
   if (path.startsWith('visual.')) { applyVisual(); applyActors(); objects.sync(state()); return }
   if (path.startsWith('source.') || path.startsWith('listener.')) { applyActors(); return }
   if (path.startsWith('camera.')) { applyCamera(); return }
@@ -226,6 +241,23 @@ const api = {
     patch({ 'listener.yaw': Math.round(-yaw), 'listener.pitch': Math.round(pitch) })
   },
   setSignal: (type) => audio.setSignal(type, state()),
+  setMoveMode: (mode) => { set('movement.mode', mode); controller.setMode(mode) },
+  requestLock: () => controller.requestLock(),
+  playTrack: async (id) => {
+    const track = trackById(id)
+    if (!track) return
+    try {
+      set('audio.track', id)
+      set('audio.signal', 'file')
+      set('audio.enabled', true)
+      await audio.loadTrack(track, state())
+      refreshAll()
+      toast(track.icon + '  ' + track.name)
+    } catch (e) {
+      toast('Не удалось загрузить трек')
+      console.error(e)
+    }
+  },
   pickFile: () => {
     const input = document.createElement('input')
     input.type = 'file'
@@ -255,6 +287,8 @@ const panel = buildPanel(document.getElementById('panel-body'), api)
 /*  клавиатура и мелочи UI                                             */
 /* ------------------------------------------------------------------ */
 
+const hint = document.getElementById('hint')
+const HINT_DEFAULT = hint.innerHTML
 const panelEl = document.getElementById('panel')
 document.getElementById('panel-toggle').onclick = () => panelEl.classList.toggle('collapsed')
 
@@ -275,6 +309,13 @@ addEventListener('keydown', (e) => {
     case '3': api.setView('side'); break
     case '4': api.setView('top'); break
     case 'f': api.fitScene(); break
+    case 'm': {
+      const order = ['orbit', 'walk', 'drone']
+      const next = order[(order.indexOf(state().movement.mode) + 1) % order.length]
+      api.setMoveMode(next)
+      refreshAll()
+      break
+    }
   }
 })
 
@@ -305,13 +346,17 @@ if (hasLocal() && loadLocal()) {
 api.fitScene()
 
 view.onFrame((dt, t) => {
+  controller.update(dt)
   source.animate(dt, t, state())
   listener.animate(dt, t)
   ring.animate(dt, t, view.camera)
   const metrics = audio.tick(dt, state())
-  rays.update(audio.paths, state(), state().visual.rays && state().audio.enabled && state().audio.reflections)
+  const on = state().audio.enabled
+  rays.updateMirror(audio.imagePaths, state(), on && state().visual.rays && state().audio.reflections)
+  rays.updateTrace(audio.raySamples, on && state().visual.rayPaths && state().audio.rays)
   hud.update(state(), dt, metrics)
 })
 
 // удобно для отладки из консоли
-window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, selfTest, computePaths, binauralTaps }
+window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps,
+  trace: (n) => { const st = getState(); const sc = buildAcousticScene(st); return traceScene(sc, [st.source.x, st.source.y, st.source.z], [st.listener.x, st.listener.y, st.listener.z], 343, { rays: n, order: st.audio.rayOrder }) } }

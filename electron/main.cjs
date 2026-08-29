@@ -1,5 +1,8 @@
 const { app, BrowserWindow, shell } = require('electron')
 const path = require('node:path')
+const { registerScheme, serve, indexUrl } = require('./serve.cjs')
+
+registerScheme()
 
 // В деве грузим Vite-сервер, в собранном приложении — статические файлы из dist.
 const DEV_URL = process.env.D3_DEV_URL || null
@@ -37,7 +40,7 @@ function createWindow() {
     win.loadURL(DEV_URL)
     win.webContents.openDevTools({ mode: 'detach' })
   } else {
-    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'))
+    win.loadURL(indexUrl)
   }
 
   win.on('closed', () => { win = null })
@@ -52,6 +55,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(() => {
+    serve(path.join(__dirname, '..', 'dist'))
     createWindow()
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
