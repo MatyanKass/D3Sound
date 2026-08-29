@@ -447,6 +447,26 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
   return t
 }
 
+/** Видимость между точками, игнорируя один объект (его мы как раз огибаем). */
+export function occludedExcept(scene, a, b, exceptId) {
+  const objects = scene.objects
+  if (!objects.length) return false
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
+  const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (dist < 1e-6) return false
+  const inv = 1 / dist
+  const ndx = dx * inv, ndy = dy * inv, ndz = dz * inv
+  const idx = 1 / (ndx || 1e-12), idy = 1 / (ndy || 1e-12), idz = 1 / (ndz || 1e-12)
+  const limit = dist - 1e-3
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i]
+    if (obj.id === exceptId) continue
+    if (!hitsAabb(obj.aabb, a[0], a[1], a[2], idx, idy, idz, limit)) continue
+    if (objectHitFast(obj, a[0], a[1], a[2], ndx, ndy, ndz, limit, sharedHit) > 0) return true
+  }
+  return false
+}
+
 /** Быстрая проверка прямой видимости между точками (только объекты). */
 export function occludedFast(scene, ax, ay, az, bx, by, bz, hit) {
   const objects = scene.objects

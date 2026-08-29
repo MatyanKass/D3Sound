@@ -211,10 +211,11 @@ export const ROOM_PRESETS = {
   studio: {
     label: 'Студия звукозаписи',
     width: 4.6, depth: 6.0, height: 3.0,
-    walls: 'acoustic', floor: 'woodFloor', ceiling: 'acoustic',
+    walls: 'drywall', floor: 'woodFloor', ceiling: 'ceilingTile',
     air: 'studio',
-    construction: 'Комната в комнате: ГКЛ в два слоя, поверх — акустические панели '
-      + '50 мм, в углах басовые ловушки. Пол деревянный по лагам, потолочное облако.',
+    construction: 'Комната в комнате: ГКЛ в два слоя по стойкам, на стенах — акустические '
+      + 'панели 50 мм (объекты сцены), в углах басовые ловушки, подвесной акустический '
+      + 'потолок и облако над рабочим местом. Пол деревянный по лагам.',
     build: studioRoom,
   },
   bathroom: {

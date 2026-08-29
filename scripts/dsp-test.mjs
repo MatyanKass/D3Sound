@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
 import { DEFAULT_STATE, sabineRT60, airOf, applyRoomPreset, getState } from '../src/state.js'
+import { MATERIALS } from '../src/audio/materials.js'
 import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
 import { BANDS } from '../src/audio/materials.js'
 import { buildAcousticScene } from '../src/audio/geometry.js'
@@ -17,6 +18,7 @@ import { simulate } from '../src/audio/simulation.js'
 import { buildIR, measureRT60 } from '../src/audio/ir.js'
 import { computeDirect, computeImagePaths, binauralTaps } from '../src/audio/physics.js'
 import { directOcclusion, maekawa } from '../src/audio/occlusion.js'
+import { roomSurfaces } from '../src/state.js'
 
 const DIR = path.dirname(fileURLToPath(import.meta.url))
 const FS = 48000
@@ -311,9 +313,81 @@ function testEarlyReflections() {
   }
 }
 
+/**
+ * Калибровка диффузного поля: энергия, собранная симуляцией, против классической
+ * формулы p²_rev = 16π/A. Это якорь абсолютного уровня реверберации.
+ */
+function testFieldCalibration(width, depth, height, mat, dist) {
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.objects = []
+  state.room = { ...state.room, width, depth, height, walls: mat, floor: mat, ceiling: mat }
+  state.listener = { ...state.listener, x: 0, y: 1.6, z: 0 }
+  state.source = { ...state.source, x: 0, y: 1.6, z: -dist }
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const sim = simulate(scene, [0, 1.6, -dist], [0, 1.6, 0], air.c,
+    BANDS.map((f) => air.alphaAt(f)), { rays: 2048, irSeconds: 4, seed: 3, sampleRays: 0, minOrder: 1 })
+
+  const band = 2
+  let sumE = 0
+  for (let i = 0; i < sim.bins; i++) sumE += sim.energy[band * sim.bins + i]
+  const scale = 2 / 0.5
+  const simRev = sumE * scale * scale
+
+  const s = roomSurfaces(state.room)
+  const alpha = MATERIALS[mat].absorption[band]
+  const A = (s.walls + s.floor + s.ceiling) * alpha
+  const theory = 16 * Math.PI / A
+  const diffDb = 10 * Math.log10(simRev / theory)
+  return {
+    test: 'field', room: width + 'x' + depth + 'x' + height + ' ' + mat, dist,
+    simRev: +simRev.toFixed(2), theory: +theory.toFixed(2),
+    diffDb: +diffDb.toFixed(1),
+    ok: Math.abs(diffDb) < 3,
+  }
+}
+
+/** Межушные признаки прямого звука против измеренных HRTF. */
+function testBinauralCues() {
+  const rows = []
+  for (const az of [0, 30, 60, 90]) {
+    const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+    state.objects = []
+    state.room = { ...state.room, width: 14, depth: 14, height: 5 }
+    state.listener = { ...state.listener, x: 0, y: 1.6, z: 0, yaw: 0, pitch: 0 }
+    const a = az * Math.PI / 180
+    state.source = { ...state.source, x: Math.sin(a) * 2, y: 1.6, z: -Math.cos(a) * 2 }
+    const air = airOf(state.room)
+    const scene = buildAcousticScene(state)
+    const t = binauralTaps([computeDirect(state, scene, air)], state, air)[0]
+    const itdMs = (t.dl - t.dr) * 1000
+    const expected = (state.listener.headSize / air.c) *
+      (Math.min(Math.PI / 2, a) + Math.sin(Math.min(Math.PI / 2, a))) * 1000
+    const ildLow = 20 * Math.log10(t.gr[0] / t.gl[0])
+    const ildMid = 20 * Math.log10(t.gr[1] / t.gl[1])
+    const ildHigh = 20 * Math.log10(t.gr[2] / t.gl[2])
+    rows.push({
+      az,
+      itdMs: +itdMs.toFixed(3), expectedMs: +expected.toFixed(3),
+      ildLow: +ildLow.toFixed(1), ildMid: +ildMid.toFixed(1), ildHigh: +ildHigh.toFixed(1),
+    })
+  }
+  const at90 = rows[3]
+  const ok =
+    Math.abs(at90.itdMs - at90.expectedMs) < 0.02 &&
+    at90.ildHigh > at90.ildMid && at90.ildMid > at90.ildLow &&
+    at90.ildHigh > 12 && at90.ildLow < 4 &&
+    rows[0].itdMs === 0
+  return { test: 'binaural', rows, ok }
+}
+
 /* ------------------------------------------------------------------ */
 
 const results = [
+  testBinauralCues(),
+  testFieldCalibration(6, 8, 3, 'plaster', 2),
+  testFieldCalibration(6, 8, 3, 'carpet', 2),
+  testFieldCalibration(12, 16, 6, 'plaster', 4),
   testAir(),
   testSpatializer(),
   testReverbStability(),

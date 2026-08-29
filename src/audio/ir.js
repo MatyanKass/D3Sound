@@ -25,7 +25,7 @@ export function buildIR(sim, opts = {}) {
   const pitch = (opts.pitch || 0) * Math.PI / 180
   const seed = opts.seed || 12345
 
-  const { energy, dirX, dirY, dirZ, bins, binSec } = sim
+  const { energy, dirX, dirY, dirZ, binEnergy, bins, binSec } = sim
   const B = BAND_COUNT
 
   // --- где обрывается хвост: −60 дБ от пика суммарной энергии
@@ -50,12 +50,15 @@ export function buildIR(sim, opts = {}) {
   if (peak <= 0) return { left: L, right: R, seconds: len / fs, peak: 0, empty: true }
 
   // --- два независимых шума: из них получаем нужную взаимную корреляцию
+  // белый шум с единичной дисперсией: после октавной фильтрации в полосе
+  // останется ровно её доля мощности — это и есть нужный уровень
   const rnd = mulberry32(seed)
   const noiseA = new Float32Array(len)
   const noiseB = new Float32Array(len)
+  const k = Math.sqrt(3)
   for (let i = 0; i < len; i++) {
-    noiseA[i] = rnd() * 2 - 1
-    noiseB[i] = rnd() * 2 - 1
+    noiseA[i] = (rnd() * 2 - 1) * k
+    noiseB[i] = (rnd() * 2 - 1) * k
   }
 
   const bandA = new Float32Array(len)
@@ -63,11 +66,14 @@ export function buildIR(sim, opts = {}) {
   const samplesPerBin = binSec * fs
   const maxItd = Math.round((headSize / c) * fs) + 2
 
-  // направление каждого бина в системе слушателя
+  // направление каждого бина в системе слушателя и степень его выраженности
   const dirs = new Float32Array(bins * 3)
+  const focus = new Float32Array(bins)
   for (let i = 0; i < bins; i++) {
     let x = dirX[i], y = dirY[i], z = dirZ[i]
     const l = Math.hypot(x, y, z)
+    // если энергия пришла со всех сторон, векторы гасят друг друга — поле диффузное
+    focus[i] = binEnergy && binEnergy[i] > 0 ? Math.min(1, l / binEnergy[i]) : 0
     if (l < 1e-12) { dirs[i * 3] = 0; dirs[i * 3 + 1] = 0; dirs[i * 3 + 2] = -1; continue }
     x /= l; y /= l; z /= l
     // мир → голова (сначала yaw, потом pitch)
@@ -101,9 +107,10 @@ export function buildIR(sim, opts = {}) {
       if (dens <= 0) continue
       const amp = Math.sqrt(dens) * scale
 
-      // направление и уши
-      const dx = dirs[bin * 3]
-      const dy = dirs[bin * 3 + 1]
+      // направление и уши: чем выраженнее приход, тем сильнее межушные признаки
+      const f = focus[bin]
+      const dx = dirs[bin * 3] * f
+      const dy = dirs[bin * 3 + 1] * f
       const dz = dirs[bin * 3 + 2]
       const shadowL = Math.pow(10, -(shadowDb * (1 + dx) / 2) / 20)
       const shadowR = Math.pow(10, -(shadowDb * (1 - dx) / 2) / 20)
@@ -112,8 +119,9 @@ export function buildIR(sim, opts = {}) {
       const itd = (headSize / c) * (thetaAbs + Math.sin(thetaAbs)) * Math.sqrt(Math.max(0, 1 - dy * dy))
       const itdS = Math.round(itd * fs * (az < 0 ? -1 : 1) * 0.5)
 
-      // взаимная корреляция ушей падает со временем — диффузное поле
-      const rho = Math.exp(-tSec / 0.09)
+      // взаимная корреляция ушей: направленный приход — когерентен,
+      // рассеянное поле — нет; вдобавок когерентность падает со временем
+      const rho = Math.min(1, Math.max(f, Math.exp(-tSec / 0.09) * 0.7))
       const beta = Math.sqrt(Math.max(0, 1 - rho * rho))
 
       const iL = i + maxItd + itdS
@@ -124,12 +132,14 @@ export function buildIR(sim, opts = {}) {
   }
 
   let irPeak = 0
+  let irEnergy = 0
   for (let i = 0; i < len; i++) {
     const a = Math.abs(L[i]); if (a > irPeak) irPeak = a
     const d = Math.abs(R[i]); if (d > irPeak) irPeak = d
+    irEnergy += L[i] * L[i] + R[i] * R[i]
   }
 
-  return { left: L, right: R, seconds: len / fs, peak: irPeak, empty: irPeak < 1e-9 }
+  return { left: L, right: R, seconds: len / fs, peak: irPeak, energy: irEnergy, empty: irPeak < 1e-9 }
 }
 
 /**

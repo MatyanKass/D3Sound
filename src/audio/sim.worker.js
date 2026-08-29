@@ -19,6 +19,7 @@ self.onmessage = (e) => {
       right: ir.right,
       seconds: ir.seconds,
       peak: ir.peak,
+      energy: ir.energy,
       empty: ir.empty,
       rt60: Array.from(sim.rt60),
       stats: sim.stats,

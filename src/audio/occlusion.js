@@ -10,11 +10,11 @@
  * Низкие частоты огибают преграду легко, высокие — почти нет. Поэтому за стеной
  * остаётся глухой бубнёж, а не тихая копия исходного звука.
  */
-import { blockers, occluded } from './geometry.js'
+import { blockers, occludedExcept } from './geometry.js'
 import { BANDS, BAND_COUNT } from './materials.js'
 
 const MAX_DIFFRACTION_DB = 25
-const MARGIN = 0.06
+const MARGIN = 0.12
 
 /** Затухание на кромке по Маекаве, дБ. */
 export function maekawa(delta, freq, c) {
@@ -90,12 +90,16 @@ export function pathOcclusion(scene, a, b) {
   return gain
 }
 
-/** Кандидаты обхода: углы и середины рёбер габаритов преград. */
+/**
+ * Кандидаты обхода: углы и середины рёбер габаритов преграды.
+ * Сам огибаемый предмет из проверки видимости исключаем — иначе точка
+ * у его же грани всегда «перекрыта», и дифракция никогда не находится.
+ */
 function findDetours(scene, S, L, list, direct) {
   const deltas = []
   for (const obj of list) {
     for (const p of bypassPoints(obj)) {
-      if (occluded(scene, S, p) || occluded(scene, p, L)) continue
+      if (occludedExcept(scene, S, p, obj.id) || occludedExcept(scene, p, L, obj.id)) continue
       const d = dist(S, p) + dist(p, L) - direct
       if (d > 0) deltas.push(d)
     }

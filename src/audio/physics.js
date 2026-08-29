@@ -58,7 +58,7 @@ export function computeDirect(state, scene, air) {
     ? { gain: new Float64Array(BAND_COUNT).fill(1), extraDelay: 0, blocked: false, attenuationDb: 0 }
     : directOcclusion(scene, S, L, c)
 
-  const spread = 1 / Math.max(minD, dist)
+  const spread = (state.audio.directGain ?? 1) / Math.max(minD, dist)
   const airG = airBands(air, dist)
   const bands = new Float64Array(BAND_COUNT)
   for (let b = 0; b < BAND_COUNT; b++) bands[b] = spread * airG[b] * occ.gain[b]
@@ -99,8 +99,9 @@ export function computeImagePaths(state, scene, air, order = 1) {
       let refl = 1
       for (const p of reflections) {
         const m = MATERIALS[p.material] || MATERIALS.drywall
-        // отражается доля энергии (1 − α) и часть уходит в рассеяние
-        const spec = (1 - m.absorption[b]) * (1 - 0.6 * m.scattering[b])
+        // зеркально уходит только незарассеянная доля: (1 − α)(1 − s).
+        // Рассеянная часть не теряется — её подхватывает симуляция поля.
+        const spec = (1 - m.absorption[b]) * (1 - m.scattering[b])
         refl *= Math.sqrt(Math.max(0.002, spec))
       }
       bands[b] = spread * airG[b] * refl

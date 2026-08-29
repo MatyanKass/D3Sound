@@ -48,7 +48,7 @@ export function createEngine() {
   let starting = false
 
   // свёртка: два узла с кроссфейдом
-  const conv = { a: null, b: null, gainA: null, gainB: null, active: 'a', seconds: 0, peak: 0 }
+  const conv = { a: null, b: null, gainA: null, gainB: null, active: 'a', seconds: 0, peak: 0, energy: 0 }
 
   // геометрия и симуляция
   let scene = null
@@ -237,7 +237,9 @@ export function createEngine() {
       irSeconds: au.irSeconds,
       receiver: au.receiver,
       binMs: au.binMs || 4,
-      minOrder: au.reflections ? 2 : 1,
+      // зеркальные источники уже дают порядки 1…order — начинаем со следующего,
+      // иначе одна и та же энергия попадёт в звук дважды
+      minOrder: au.reflections ? (au.order || 1) + 1 : 1,
       sampleRays: state.visual.rayPaths ? 24 : 0,
       seed: ++simId,
     }
@@ -312,6 +314,7 @@ export function createEngine() {
     if (msg.samples && msg.samples.length) raySamples = msg.samples
     conv.seconds = msg.seconds
     conv.peak = msg.peak
+    conv.energy = msg.energy || 0
     if (msg.empty || !ctx) return
 
     const len = msg.left.length
@@ -404,6 +407,21 @@ export function createEngine() {
     dry.gain.setTargetAtTime(1, ctx.currentTime, 0.02)
     master.gain.setTargetAtTime(au.master * state.source.gain, ctx.currentTime, 0.03)
 
+    /* --- баланс прямого звука и поля (как меряют акустики) --- */
+    let eDirect = 0
+    for (let b = 0; b < direct.bands.length; b++) eDirect += direct.bands[b] * direct.bands[b]
+    eDirect /= direct.bands.length
+    let eEarly = 0
+    for (const p of lastImagePaths) {
+      let e = 0
+      for (let b = 0; b < p.bands.length; b++) e += p.bands[b] * p.bands[b]
+      eEarly += (e / p.bands.length) * (au.reflectionGain || 1) * (au.reflectionGain || 1)
+    }
+    const eField = useConvolution
+      ? conv.energy * au.reverbMix * au.reverbMix
+      : 0
+    const drrDb = 10 * Math.log10(Math.max(1e-12, eDirect) / Math.max(1e-12, eEarly + eField))
+
     /* --- метрики --- */
     if (dt > 0) {
       const rate = lastDirectDelay === null ? 0 : (direct.delay - lastDirectDelay) / dt
@@ -439,6 +457,7 @@ export function createEngine() {
       alpha8k: air.alpha8k,
       arrivalMs: direct.delay * 1000,
       occlusionDb: direct.occlusion ? direct.occlusion.attenuationDb : 0,
+      drrDb,
       irSeconds: conv.seconds,
       simMs: simStats ? simStats.ms : 0,
       rays: simStats ? simStats.rays : 0,

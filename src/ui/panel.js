@@ -382,6 +382,7 @@ export function buildPanel(root, api) {
   toggle(phys, { label: 'Доплер', path: 'audio.doppler' })
   toggle(phys, { label: 'Ранние отражения', path: 'audio.reflections' })
   select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (30 путей)' }, onChange: (v) => set('audio.order', Number(v)) })
+  slider(phys, { label: 'Прямой звук ×', path: 'audio.directGain', min: 0.1, max: 3, step: 0.05 })
   slider(phys, { label: 'Уровень отраж.', path: 'audio.reflectionGain', min: 0, max: 2, step: 0.01 })
   slider(phys, { label: 'Доплер ×', path: 'audio.dopplerAmount', min: 0, max: 4, step: 0.05 })
   toggle(phys, { label: 'Преграды', path: 'audio.occlusion' })
@@ -405,7 +406,10 @@ export function buildPanel(root, api) {
   slider(sim, { label: 'Пересчёт, с', path: 'audio.simInterval', min: 0.5, max: 15, step: 0.5 })
   slider(sim, { label: 'Порог смещения, м', path: 'audio.simMoveThreshold', min: 0.1, max: 3, step: 0.1 })
   buttons(sim, [{ label: 'Пересчитать поле', accent: true, onClick: () => api.rebuildField() }])
-  note(phys, 'Прямой путь и зеркальные отражения считаются каждый кадр, диффузное поле — трассировкой лучей: они отражаются от стен и расставленных объектов, а RT60 берётся из реальной кривой затухания энергии.')
+  note(phys, 'Все три множителя на 1.0 — физический баланс: на расстоянии больше критического '
+    + 'радиуса поле по энергии сильнее прямого звука, так в реальной комнате и есть. '
+    + 'В наушниках без слежения за головой это иногда мешает — тогда прибавьте прямой звук '
+    + 'или убавьте реверб. Текущее соотношение видно в телеметрии («Прямой / поле»).')
 
   /* ------------------------- сцена ------------------------- */
   const scene = folder(root, 'Сцена', '💾', false)

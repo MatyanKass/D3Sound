@@ -76,13 +76,16 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
   const dirX = new Float64Array(nBins)
   const dirY = new Float64Array(nBins)
   const dirZ = new Float64Array(nBins)
+  const binEnergy = new Float64Array(nBins)   // скалярная сумма — для оценки фокуса
 
   // множитель энергии воздуха на метр по полосам
   const airPerMeter = new Float64Array(B)
   for (let b = 0; b < B; b++) airPerMeter[b] = Math.pow(10, -(airDb[b] || 0) / 10)
 
-  const receiverArea = Math.PI * o.receiver * o.receiver
-  const invFourPi = 1 / (4 * Math.PI)
+  // Оценка «диффузного дождя»: после отражения энергия уходит по Ламберту
+  // (плотность ~cosθ/π), приёмник виден под телесным углом πr²/d².
+  // Отсюда доля, попадающая в приёмник: cosθ · r²/d².
+  const receiverR2 = o.receiver * o.receiver
   const e0 = 1 / nRays
 
   const rotA = rnd() * Math.PI * 2
@@ -147,7 +150,7 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
           const tx = vx * inv, ty = vy * inv, tz = vz * inv
           let cosN = tx * hit.nx + ty * hit.ny + tz * hit.nz
           if (cosN < 0) cosN = -cosN
-          const det = receiverArea * invFourPi / (dLP * dLP) * (0.35 + 0.65 * cosN)
+          const det = cosN * receiverR2 / (dLP * dLP)
           const bin = (arrival / binSec) | 0
           let sum = 0
           for (let b = 0; b < B; b++) {
@@ -158,6 +161,7 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
           dirX[bin] -= tx * sum
           dirY[bin] -= ty * sum
           dirZ[bin] -= tz * sum
+          binEnergy[bin] += sum
           deposits++
         }
       }
@@ -193,7 +197,7 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
   }
 
   return {
-    energy, dirX, dirY, dirZ,
+    energy, dirX, dirY, dirZ, binEnergy,
     bins: nBins, binSec, bands: B,
     rt60,
     samples,

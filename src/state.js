@@ -98,6 +98,9 @@ export const DEFAULT_STATE = {
     dopplerAmount: 1.0,
     occlusion: true,
 
+    // баланс слоёв (1.0 — физический уровень)
+    directGain: 1.0,
+
     // ранние отражения
     reflections: true,
     order: 2,
@@ -197,7 +200,7 @@ export function applyRoomPreset(key, { withFurniture = true } = {}) {
     state.room.pressure = a.pressure
     state.room.altitude = Math.round(altitudeFromPressure(a.pressure))
   }
-  if (withFurniture) state.objects = presetObjects(key)
+  state.objects = withFurniture ? presetObjects(key) : []
   // источник и слушатель — внутрь комнаты
   const hx = p.width / 2 - 0.4, hz = p.depth / 2 - 0.4
   state.source.x = clamp(state.source.x, -hx, hx)

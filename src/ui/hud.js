@@ -34,6 +34,7 @@ export function createHUD(root) {
     <div class="hud__row"><span>Частиц / мс</span><b data-k="rays">—</b></div>
     <div class="hud__row"><span>Отражений на луч</span><b data-k="bounces">—</b></div>
     <div class="hud__row"><span>Длина ИХ</span><b data-k="ir">—</b></div>
+    <div class="hud__row"><span>Прямой / поле</span><b data-k="drr">—</b></div>
     <div class="hud__row"><span>Перекрытие</span><b data-k="occ">—</b></div>
     <div class="hud__row"><span>Доплер</span><b data-k="dop">—</b></div>
     <div class="hud__row"><span>Латентность</span><b data-k="lat">—</b></div>
@@ -95,6 +96,8 @@ export function createHUD(root) {
       out.ir.textContent = metrics.irSeconds ? metrics.irSeconds.toFixed(2) + ' с' : '—'
       out.mode.textContent = metrics.mode || '—'
       out.occ.textContent = metrics.occlusionDb > 0.3 ? '−' + metrics.occlusionDb.toFixed(1) + ' дБ' : 'нет'
+      out.drr.textContent = Number.isFinite(metrics.drrDb)
+        ? (metrics.drrDb > 0 ? '+' : '') + metrics.drrDb.toFixed(1) + ' дБ' : '—'
       out.dop.textContent = Math.abs(metrics.doppler) < 0.5 ? '0 ц' : metrics.doppler.toFixed(0) + ' ц'
       out.lat.textContent = metrics.latency ? metrics.latency.toFixed(1) + ' мс' : '—'
       out.lvl.textContent = metrics.level > -119 ? metrics.level.toFixed(1) + ' дБ' : '—'
