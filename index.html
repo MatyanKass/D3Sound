@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; media-src 'self' blob:" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>D3Sound — 3D Audio Sandbox</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔊</text></svg>" />
+  <link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="viewport"></canvas>
+
+    <aside id="panel" class="panel">
+      <header class="panel__head">
+        <div class="brand">
+          <span class="brand__dot"></span>
+          <div>
+            <h1>D3Sound</h1>
+            <p>3D audio sandbox · v0.1</p>
+          </div>
+        </div>
+        <button id="panel-toggle" class="icon-btn" title="Скрыть панель (H)">‹</button>
+      </header>
+      <div id="panel-body" class="panel__body"></div>
+    </aside>
+
+    <div id="hud" class="hud"></div>
+
+    <div id="hint" class="hint">
+      ЛКМ — вращение · ПКМ — панорама · Колесо — зум · Клик по объекту — выбрать ·
+      <b>G</b>/<b>R</b> — режим гизмо · <b>Esc</b> — снять выбор · <b>H</b> — панель
+    </div>
+  </div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

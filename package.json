@@ -4,15 +4,52 @@
   "version": "0.1.0",
   "type": "module",
   "description": "D3Sound - 3D audio sandbox: room, sources, listener, physics (WIP)",
+  "main": "electron/main.cjs",
   "scripts": {
+    "app": "node scripts/dev.mjs",
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win portable --publish never",
+    "dist:setup": "npm run build && electron-builder --win nsis --publish never"
   },
   "devDependencies": {
+    "electron": "^40.0.0",
+    "electron-builder": "^26.0.12",
     "vite": "^7.1.5"
   },
   "dependencies": {
     "three": "^0.180.0"
+  },
+  "build": {
+    "appId": "com.matyankass.d3sound",
+    "productName": "D3Sound",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "D3Sound-${version}-portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "D3Sound-${version}-setup.exe"
+    }
   }
 }

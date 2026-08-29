@@ -1,0 +1,66 @@
+import { speedOfSound, sabineRT60, roomModes } from '../state.js'
+
+/**
+ * Информационная панель: геометрия «источник ↔ слушатель» и простая
+ * акустика комнаты. Всё считается из состояния — это первые кирпичи физики.
+ */
+export function createHUD(root) {
+  root.innerHTML = `
+    <h2>Телеметрия</h2>
+    <div class="hud__row"><span>Дистанция</span><b data-k="dist">—</b></div>
+    <div class="hud__row"><span>Азимут</span><b data-k="az">—</b></div>
+    <div class="hud__row"><span>Возвышение</span><b data-k="el">—</b></div>
+    <div class="hud__row"><span>Задержка</span><b data-k="delay">—</b></div>
+    <div class="hud__row"><span>ITD (Вудворт)</span><b data-k="itd">—</b></div>
+    <div class="hud__row"><span>Уровень 1/r</span><b data-k="spl">—</b></div>
+    <hr>
+    <h2>Комната</h2>
+    <div class="hud__row"><span>Объём</span><b data-k="vol">—</b></div>
+    <div class="hud__row"><span>RT60 (Сэбин)</span><b data-k="rt60">—</b></div>
+    <div class="hud__row"><span>Скорость звука</span><b data-k="c">—</b></div>
+    <div class="hud__row"><span>Моды</span><b data-k="modes">—</b></div>
+    <hr>
+    <div class="hud__row"><span>FPS</span><b data-k="fps">—</b></div>
+  `
+  const out = {}
+  for (const node of root.querySelectorAll('[data-k]')) out[node.dataset.k] = node
+
+  let frames = 0, acc = 0, fps = 0
+
+  function update(state, dt) {
+    frames++; acc += dt
+    if (acc >= 0.5) { fps = Math.round(frames / acc); frames = 0; acc = 0 }
+
+    const s = state.source, l = state.listener, r = state.room
+    const dx = s.x - l.x, dy = s.y - l.y, dz = s.z - l.z
+    const dist = Math.hypot(dx, dy, dz)
+
+    // в систему координат слушателя (перед = -Z при yaw = 0)
+    const yaw = -l.yaw * Math.PI / 180
+    const lx = dx * Math.cos(yaw) - dz * Math.sin(yaw)
+    const lz = dx * Math.sin(yaw) + dz * Math.cos(yaw)
+    const az = Math.atan2(lx, -lz) * 180 / Math.PI
+    const elev = dist > 1e-6 ? Math.asin(dy / dist) * 180 / Math.PI : 0
+
+    const c = speedOfSound(r.temperature)
+    const azRad = Math.abs(az) * Math.PI / 180
+    const itd = (l.headSize / c) * (Math.min(azRad, Math.PI) + Math.sin(Math.min(azRad, Math.PI))) * 1000
+    const spl = dist > 0.01 ? -20 * Math.log10(dist) : 0
+
+    out.dist.textContent = dist.toFixed(2) + ' м'
+    out.az.textContent = az.toFixed(0) + '° ' + (Math.abs(az) < 1 ? '' : az > 0 ? '➔ право' : 'лево ⬅')
+    out.el.textContent = elev.toFixed(0) + '°'
+    out.delay.textContent = (dist / c * 1000).toFixed(1) + ' мс'
+    out.itd.textContent = itd.toFixed(3) + ' мс'
+    out.spl.textContent = (spl >= 0 ? '+' : '') + spl.toFixed(1) + ' дБ'
+
+    const vol = r.width * r.depth * r.height
+    out.vol.textContent = vol.toFixed(1) + ' м³'
+    out.rt60.textContent = sabineRT60(r).toFixed(2) + ' с'
+    out.c.textContent = c.toFixed(1) + ' м/с'
+    out.modes.textContent = roomModes(r, 3).map((m) => m.f.toFixed(0)).join(' / ') + ' Гц'
+    out.fps.textContent = String(fps)
+  }
+
+  return { update }
+}

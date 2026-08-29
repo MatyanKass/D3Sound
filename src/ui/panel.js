@@ -1,0 +1,260 @@
+import {
+  MATERIALS, ROOM_PRESETS, LIGHT_PRESETS, OBJECT_DEFAULTS,
+  getState, get, set, patch, addObject, removeObject, duplicateObject, clearObjects, objectIndex,
+  saveLocal, loadLocal, resetState, exportJSON, importJSON,
+} from '../state.js'
+import { folder, slider, select, toggle, color, text, buttons, note, el, refreshAll, group, disposeGroup } from './controls.js'
+
+const materialOptions = Object.fromEntries(Object.entries(MATERIALS).map(([k, m]) => [k, `${m.label} · α=${m.alpha}`]))
+
+const TYPE_LABELS = {
+  box: 'Куб / ящик',
+  panel: 'Панель',
+  sphere: 'Сфера',
+  cylinder: 'Цилиндр',
+  cone: 'Конус',
+}
+
+const TYPE_ICONS = { box: '⬛', panel: '▭', sphere: '⚪', cylinder: '⬮', cone: '🔺' }
+
+/**
+ * Панель настроек. api — колбэки в приложение:
+ * setView, fitScene, randomizeSource, faceSource, selectObject, getSelectedId, dropToFloor, toast.
+ */
+export function buildPanel(root, api) {
+  root.innerHTML = ''
+  group(null)
+
+  /* ------------------------- комната ------------------------- */
+  const room = folder(root, 'Комната', '🏠', true)
+
+  select(room, {
+    label: 'Пресет', path: 'room.preset',
+    options: { custom: 'Свой', ...Object.fromEntries(Object.entries(ROOM_PRESETS).map(([k, p]) => [k, p.label])) },
+    onChange: (key) => {
+      const p = ROOM_PRESETS[key]
+      if (!p) return
+      patch({
+        'room.width': p.width, 'room.depth': p.depth, 'room.height': p.height,
+        'room.walls': p.walls, 'room.floor': p.floor, 'room.ceiling': p.ceiling,
+      })
+      api.fitScene()
+      refreshAll()
+    },
+  })
+
+  const markCustom = () => set('room.preset', 'custom')
+  slider(room, { label: 'Ширина, м', path: 'room.width', min: 1, max: 60, step: 0.1, onChange: markCustom })
+  slider(room, { label: 'Глубина, м', path: 'room.depth', min: 1, max: 60, step: 0.1, onChange: markCustom })
+  slider(room, { label: 'Высота, м', path: 'room.height', min: 1.8, max: 30, step: 0.1, onChange: markCustom })
+
+  select(room, { label: 'Стены', path: 'room.walls', options: materialOptions, onChange: markCustom })
+  select(room, { label: 'Пол', path: 'room.floor', options: materialOptions, onChange: markCustom })
+  select(room, { label: 'Потолок', path: 'room.ceiling', options: materialOptions, onChange: markCustom })
+  toggle(room, { label: 'Рисовать потолок', path: 'room.ceilingVisible' })
+  slider(room, { label: 'Прозр. стен', path: 'room.wallOpacity', min: 0, max: 1, step: 0.01 })
+  slider(room, { label: 'Температура, °C', path: 'room.temperature', min: -20, max: 50, step: 0.5 })
+  slider(room, { label: 'Влажность, %', path: 'room.humidity', min: 0, max: 100, step: 1 })
+  buttons(room, [
+    { label: 'Вписать вид', onClick: () => api.fitScene() },
+    { label: 'Куб 6×6×3', onClick: () => { patch({ 'room.width': 6, 'room.depth': 6, 'room.height': 3, 'room.preset': 'custom' }); api.fitScene(); refreshAll() } },
+  ])
+
+  /* ------------------------- объекты ------------------------- */
+  const objRoot = folder(root, 'Объекты', '📦', true)
+  const addRow = el('div', 'btn-group btn-group--wrap', objRoot)
+  for (const type of Object.keys(OBJECT_DEFAULTS)) {
+    const btn = el('button', 'btn btn--icon', addRow)
+    btn.innerHTML = `${TYPE_ICONS[type] || '▪'}<span>${TYPE_LABELS[type].split(' ')[0]}</span>`
+    btn.title = 'Добавить: ' + TYPE_LABELS[type]
+    btn.onclick = () => {
+      const obj = addObject(type)
+      api.selectObject(obj.id)
+    }
+  }
+  const listBox = el('div', 'objlist', objRoot)
+  const editorBox = el('div', null, objRoot)
+
+  /** Пересобрать список объектов и редактор выбранного. */
+  function rebuildObjects() {
+    const state = getState()
+    const selectedId = api.getSelectedId()
+
+    listBox.innerHTML = ''
+    if (!state.objects.length) {
+      note(listBox, 'Пока пусто. Добавьте примитив кнопками выше — он появится в центре комнаты.')
+    }
+    for (const o of state.objects) {
+      const rowEl = el('div', 'objrow' + (o.id === selectedId ? ' objrow--active' : ''), listBox)
+      const name = el('button', 'objrow__name', rowEl)
+      name.innerHTML = `<span>${TYPE_ICONS[o.type] || '▪'}</span> ${escapeHtml(o.name)}`
+      name.onclick = () => api.selectObject(o.id)
+
+      const eye = el('button', 'objrow__btn', rowEl)
+      eye.textContent = o.visible === false ? '◌' : '◉'
+      eye.title = 'Показать / скрыть'
+      eye.onclick = () => { set(`objects.${objectIndex(o.id)}.visible`, o.visible === false); rebuildObjects() }
+
+      const del = el('button', 'objrow__btn', rowEl)
+      del.textContent = '✕'
+      del.title = 'Удалить'
+      del.onclick = () => { if (o.id === selectedId) api.selectObject(null); removeObject(o.id) }
+    }
+
+    if (state.objects.length > 1) {
+      buttons(listBox, [{ label: 'Удалить все', onClick: () => { api.selectObject(null); clearObjects() } }])
+    }
+
+    disposeGroup('object-editor')
+    editorBox.innerHTML = ''
+    const obj = state.objects.find((o) => o.id === selectedId)
+    if (!obj) {
+      note(editorBox, 'Выберите объект в списке или кликните по нему в сцене. <b>G</b> — двигать, <b>R</b> — вращать, <b>T</b> — масштаб.')
+      return
+    }
+
+    group('object-editor')
+    const i = objectIndex(obj.id)
+    const P = `objects.${i}.`
+
+    text(editorBox, { label: 'Имя', path: P + 'name', onChange: () => rebuildObjects() })
+    select(editorBox, {
+      label: 'Тип', path: P + 'type', options: TYPE_LABELS,
+      onChange: () => rebuildObjects(),
+    })
+
+    slider(editorBox, { label: 'X, м', path: P + 'pos.x', step: 0.05, bounds: () => halfBounds('width') })
+    slider(editorBox, { label: 'Y, м', path: P + 'pos.y', step: 0.05, bounds: () => [0, get('room.height')] })
+    slider(editorBox, { label: 'Z, м', path: P + 'pos.z', step: 0.05, bounds: () => halfBounds('depth') })
+    slider(editorBox, { label: 'Поворот, °', path: P + 'rot.y', min: -180, max: 180, step: 1 })
+
+    const mirror = (v) => { set(P + 'size.z', v) }
+    if (obj.type === 'sphere') {
+      slider(editorBox, { label: 'Диаметр, м', path: P + 'size.x', min: 0.05, max: 20, step: 0.05, onChange: (v) => { set(P + 'size.y', v); mirror(v) } })
+    } else if (obj.type === 'cylinder' || obj.type === 'cone') {
+      slider(editorBox, { label: 'Диаметр, м', path: P + 'size.x', min: 0.05, max: 20, step: 0.05, onChange: mirror })
+      slider(editorBox, { label: 'Высота, м', path: P + 'size.y', min: 0.05, max: 30, step: 0.05 })
+    } else {
+      slider(editorBox, { label: 'Ширина, м', path: P + 'size.x', min: 0.02, max: 40, step: 0.05 })
+      slider(editorBox, { label: 'Высота, м', path: P + 'size.y', min: 0.02, max: 30, step: 0.05 })
+      slider(editorBox, { label: 'Глубина, м', path: P + 'size.z', min: 0.02, max: 40, step: 0.05 })
+    }
+
+    color(editorBox, { label: 'Цвет', path: P + 'color' })
+    select(editorBox, { label: 'Материал', path: P + 'material', options: materialOptions })
+    slider(editorBox, { label: 'Прозрачность', path: P + 'opacity', min: 0.05, max: 1, step: 0.01 })
+    toggle(editorBox, { label: 'Каркас', path: P + 'wireframe' })
+    toggle(editorBox, { label: 'Виден', path: P + 'visible', onChange: () => rebuildObjects() })
+
+    buttons(editorBox, [
+      { label: 'На пол', onClick: () => { api.dropToFloor(obj.id); refreshAll() } },
+      { label: 'В центр', onClick: () => { patch({ [P + 'pos.x']: 0, [P + 'pos.z']: 0 }); refreshAll() } },
+    ])
+    buttons(editorBox, [
+      { label: 'Дублировать', onClick: () => { const c = duplicateObject(obj.id); api.selectObject(c.id) } },
+      { label: 'Удалить', onClick: () => { api.selectObject(null); removeObject(obj.id) } },
+    ])
+    group(null)
+  }
+
+  /* ------------------------- источник ------------------------- */
+  const src = folder(root, 'Источник звука', '🔊', true)
+  slider(src, { label: 'X, м', path: 'source.x', step: 0.05, bounds: () => halfBounds('width') })
+  slider(src, { label: 'Y (высота)', path: 'source.y', step: 0.05, bounds: () => [0.05, get('room.height') - 0.05] })
+  slider(src, { label: 'Z, м', path: 'source.z', step: 0.05, bounds: () => halfBounds('depth') })
+  color(src, { label: 'Цвет', path: 'source.color' })
+  slider(src, { label: 'Размер', path: 'source.size', min: 0.04, max: 0.6, step: 0.01 })
+  slider(src, { label: 'Громкость', path: 'source.gain', min: 0, max: 1, step: 0.01 })
+  toggle(src, { label: 'Волны', path: 'source.waves' })
+  slider(src, { label: 'Скорость волн', path: 'source.waveSpeed', min: 0.2, max: 3, step: 0.05 })
+  select(src, {
+    label: 'Направленность', path: 'source.directivity',
+    options: { omni: 'Всенаправленный', cardioid: 'Кардиоида', shotgun: 'Узкий луч' },
+  })
+  slider(src, { label: 'Поворот, °', path: 'source.yaw', min: -180, max: 180, step: 1 })
+  buttons(src, [
+    { label: 'В центр', onClick: () => { patch({ 'source.x': 0, 'source.z': 0, 'source.y': get('room.height') * 0.5 }); refreshAll() } },
+    { label: 'Случайно', onClick: () => { api.randomizeSource(); refreshAll() } },
+  ])
+
+  /* ------------------------- слушатель ------------------------- */
+  const lis = folder(root, 'Слушатель', '🎧', false)
+  slider(lis, { label: 'X, м', path: 'listener.x', step: 0.05, bounds: () => halfBounds('width') })
+  slider(lis, { label: 'Y (высота)', path: 'listener.y', step: 0.05, bounds: () => [0.05, get('room.height') - 0.05] })
+  slider(lis, { label: 'Z, м', path: 'listener.z', step: 0.05, bounds: () => halfBounds('depth') })
+  slider(lis, { label: 'Поворот, °', path: 'listener.yaw', min: -180, max: 180, step: 1 })
+  slider(lis, { label: 'Наклон, °', path: 'listener.pitch', min: -60, max: 60, step: 1 })
+  slider(lis, { label: 'Размер головы', path: 'listener.headSize', min: 0.06, max: 0.25, step: 0.005 })
+  toggle(lis, { label: 'Конус направления', path: 'listener.showCone' })
+  buttons(lis, [
+    { label: 'Взгляд на источник', onClick: () => { api.faceSource(); refreshAll() } },
+    { label: 'В центр', onClick: () => { patch({ 'listener.x': 0, 'listener.z': 0 }); refreshAll() } },
+  ])
+
+  /* ------------------------- визуал ------------------------- */
+  const vis = folder(root, 'Визуал', '🎨', false)
+  select(vis, { label: 'Освещение', path: 'visual.light', options: LIGHT_PRESETS })
+  toggle(vis, { label: 'Стены', path: 'visual.walls' })
+  toggle(vis, { label: 'Сетка пола', path: 'visual.grid' })
+  toggle(vis, { label: 'Оси координат', path: 'visual.axes' })
+  toggle(vis, { label: 'Связь и проекции', path: 'visual.link' })
+  toggle(vis, { label: 'Подписи', path: 'visual.labels' })
+  toggle(vis, { label: 'Тени', path: 'visual.shadows' })
+  toggle(vis, { label: 'Туман', path: 'visual.fog' })
+  toggle(vis, { label: 'Свечение источника', path: 'visual.glow' })
+  slider(vis, { label: 'Качество', path: 'visual.quality', min: 0.5, max: 2, step: 0.05 })
+  color(vis, { label: 'Фон', path: 'visual.background' })
+
+  /* ------------------------- камера ------------------------- */
+  const cam = folder(root, 'Камера', '🎥', false)
+  buttons(cam, [
+    { label: 'Изо', onClick: () => api.setView('iso') },
+    { label: 'Спереди', onClick: () => api.setView('front') },
+    { label: 'Сбоку', onClick: () => api.setView('side') },
+    { label: 'Сверху', onClick: () => api.setView('top') },
+  ])
+  slider(cam, { label: 'Угол обзора', path: 'camera.fov', min: 25, max: 95, step: 1 })
+  toggle(cam, { label: 'Автоповорот', path: 'camera.autoRotate' })
+  slider(cam, { label: 'Скорость', path: 'camera.autoRotateSpeed', min: 0.1, max: 4, step: 0.1 })
+
+  /* ------------------------- аудио (задел) ------------------------- */
+  const aud = folder(root, 'Аудио-движок', '🎚️', false)
+  note(aud, '<span class="tag">заглушка</span> Каркас: параметры уже хранятся в состоянии и уходят в движок. Физику (HRTF, отражения, окклюзию, доплер) подключим следующим шагом.')
+  toggle(aud, { label: 'Включить', path: 'audio.enabled' })
+  slider(aud, { label: 'Громкость', path: 'audio.master', min: 0, max: 1, step: 0.01 })
+  select(aud, { label: 'Затухание', path: 'audio.model', options: { inverse: '1/r (реалистичное)', linear: 'Линейное', exponential: 'Экспоненциальное' } })
+  slider(aud, { label: 'Rolloff', path: 'audio.rolloff', min: 0, max: 4, step: 0.05 })
+  slider(aud, { label: 'Ref. distance', path: 'audio.refDistance', min: 0.1, max: 10, step: 0.1 })
+  slider(aud, { label: 'Max distance', path: 'audio.maxDistance', min: 1, max: 200, step: 1 })
+  toggle(aud, { label: 'Реверберация', path: 'audio.reverb' })
+  toggle(aud, { label: 'HRTF (бинаурал)', path: 'audio.hrtf' })
+
+  /* ------------------------- сцена ------------------------- */
+  const scene = folder(root, 'Сцена', '💾', false)
+  buttons(scene, [
+    { label: 'Сохранить', accent: true, onClick: () => { saveLocal(); api.toast('Сцена сохранена') } },
+    { label: 'Загрузить', onClick: () => { api.toast(loadLocal() ? 'Сцена загружена' : 'Нет сохранений'); refreshAll() } },
+  ])
+  buttons(scene, [
+    { label: 'Экспорт JSON', onClick: () => exportJSON() },
+    { label: 'Импорт JSON', onClick: () => importJSON() },
+  ])
+  buttons(scene, [
+    { label: 'Сброс', onClick: () => { api.selectObject(null); resetState(); api.fitScene(); refreshAll() } },
+  ])
+  note(scene, 'Сцена — обычный JSON: комната, объекты, координаты и параметры аудио.')
+
+  rebuildObjects()
+  return { rebuildObjects }
+}
+
+function halfBounds(dim) {
+  const half = get('room.' + dim) / 2
+  return [-half, half]
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+}
+
+export { refreshAll }
