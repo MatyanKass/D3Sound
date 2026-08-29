@@ -1,0 +1,18 @@
+{
+  "name": "d3sound",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "D3Sound - 3D audio sandbox: room, sources, listener, physics (WIP)",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^7.1.5"
+  },
+  "dependencies": {
+    "three": "^0.180.0"
+  }
+}
