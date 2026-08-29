@@ -1,61 +1,41 @@
 /**
  * Центральное состояние сцены.
- * Всё, что видно на экране, выводится отсюда; модули подписываются на изменения.
+ * Всё, что видно и слышно, выводится отсюда; модули подписываются на изменения.
  * Пути указываются точками: set('room.width', 8).
  */
-
+import { MATERIALS, BANDS, BAND_COUNT, materialGroups } from './audio/materials.js'
 import { createAirModel, AIR_PRESETS, pressureFromAltitude, altitudeFromPressure } from './audio/air.js'
+import { ROOM_PRESETS, presetObjects } from './scene/presets.js'
 
+export { MATERIALS, BANDS, BAND_COUNT, materialGroups }
 export { AIR_PRESETS, pressureFromAltitude, altitudeFromPressure }
-
-/** Акустические материалы. alpha — коэффициент поглощения (~500 Гц), пригодится физике. */
-export const MATERIALS = {
-  concrete: { label: 'Бетон',         alpha: 0.02, color: 0x8e9199, rough: 0.95, metal: 0.0 },
-  brick:    { label: 'Кирпич',        alpha: 0.03, color: 0x9c6a56, rough: 0.92, metal: 0.0 },
-  drywall:  { label: 'Гипсокартон',   alpha: 0.10, color: 0xd8d4cc, rough: 0.90, metal: 0.0 },
-  wood:     { label: 'Дерево',        alpha: 0.15, color: 0xa8763f, rough: 0.70, metal: 0.0 },
-  glass:    { label: 'Стекло',        alpha: 0.04, color: 0x9fc7d6, rough: 0.08, metal: 0.0 },
-  carpet:   { label: 'Ковролин',      alpha: 0.45, color: 0x6b5b73, rough: 1.00, metal: 0.0 },
-  curtain:  { label: 'Ткань / штора', alpha: 0.55, color: 0x4a5a6e, rough: 1.00, metal: 0.0 },
-  acoustic: { label: 'Акуст. панель', alpha: 0.85, color: 0x2f3540, rough: 1.00, metal: 0.0 },
-  metal:    { label: 'Металл',        alpha: 0.01, color: 0xb8bcc4, rough: 0.28, metal: 0.85 },
-}
-
-export const ROOM_PRESETS = {
-  studio:    { label: 'Студия',         width: 5,   depth: 6,   height: 3.0, walls: 'acoustic', floor: 'wood',     ceiling: 'acoustic' },
-  living:    { label: 'Гостиная',       width: 6,   depth: 8,   height: 2.9, walls: 'drywall',  floor: 'carpet',   ceiling: 'drywall' },
-  hall:      { label: 'Концертный зал', width: 18,  depth: 26,  height: 12,  walls: 'wood',     floor: 'wood',     ceiling: 'drywall' },
-  garage:    { label: 'Гараж',          width: 6,   depth: 7,   height: 3.2, walls: 'concrete', floor: 'concrete', ceiling: 'concrete' },
-  cathedral: { label: 'Собор',          width: 22,  depth: 40,  height: 24,  walls: 'brick',    floor: 'concrete', ceiling: 'brick' },
-  booth:     { label: 'Кабина',         width: 2.2, depth: 2.2, height: 2.4, walls: 'acoustic', floor: 'carpet',   ceiling: 'acoustic' },
-}
-
+export { ROOM_PRESETS, presetObjects }
 
 export const LIGHT_PRESETS = {
-  studio:  'Студийный',
-  warm:    'Тёплый',
+  studio: 'Студийный',
+  warm: 'Тёплый',
   neutral: 'Нейтральный',
-  night:   'Ночь',
-  club:    'Клуб',
+  night: 'Ночь',
+  club: 'Клуб',
 }
 
 export const DEFAULT_STATE = {
   room: {
-    preset: 'custom',
-    width: 8, depth: 10, height: 3.2,
-    walls: 'drywall', floor: 'wood', ceiling: 'drywall',
+    preset: 'gaming',
+    width: 4.2, depth: 5.4, height: 2.65,
+    walls: 'drywall', floor: 'laminate', ceiling: 'drywall',
     ceilingVisible: false,
-    wallOpacity: 0.55,
+    wallOpacity: 0.5,
     airPreset: 'room',
     temperature: 20,      // °C
     humidity: 45,         // %
     pressure: 101.325,    // кПа
-    altitude: 0,          // м над уровнем моря (задаёт давление)
+    altitude: 0,          // м над уровнем моря
   },
   source: {
-    x: 2, y: 1.4, z: -2.5,
+    x: 1.1, y: 1.0, z: -2.1,
     color: '#ff6b4a',
-    size: 0.18,
+    size: 0.16,
     waves: true,
     waveSpeed: 1.0,
     directivity: 'omni',
@@ -63,18 +43,19 @@ export const DEFAULT_STATE = {
     gain: 0.8,
   },
   listener: {
-    x: 0, y: 1.6, z: 2.5,
+    x: -0.4, y: 1.2, z: -1.1,
     yaw: 0,
     pitch: 0,
-    headSize: 0.11,
+    headSize: 0.0875,
     showCone: true,
   },
+  objects: presetObjects('gaming'),
   visual: {
     grid: true,
     rays: true,
     rayPaths: true,
-    wavefront: true,        // фронт волны идёт с реальной скоростью звука
-    wavefrontSlow: 60,      // во сколько раз замедлить показ
+    wavefront: true,
+    wavefrontSlow: 60,
     axes: false,
     walls: true,
     link: true,
@@ -86,40 +67,13 @@ export const DEFAULT_STATE = {
     quality: 1.0,
     background: '#0d0f14',
   },
-  objects: [],
   camera: {
     autoRotate: false,
     autoRotateSpeed: 0.6,
-    fov: 55,
-  },
-  audio: {
-    enabled: false,
-    master: 0.7,
-    signal: 'pink',      // pink | clicks | sweep | sine | file
-    freq: 440,
-    itd: true,           // межушная задержка (модель Вудворта)
-    shadow: true,        // затенение головой (ILD + фильтр)
-    pinna: true,         // ушная раковина: высота и перед/зад
-    air: true,           // воздушное поглощение с расстоянием
-    doppler: true,       // сдвиг высоты при движении
-    reflections: true,   // ранние отражения (зеркальные источники)
-    order: 1,            // порядок отражений: 1 или 2
-    reflectionGain: 0.9,
-    reverb: true,        // поздняя реверберация (FDN)
-    reverbMix: 1.0,
-    damping: 0.5,        // демпфирование ВЧ в хвосте
-    minDistance: 0.3,    // ближе этого расстояния громкость не растёт
-    dopplerAmount: 1.0,  // 1 — честная физика, больше — утрированный эффект
-    rays: true,          // трассировка лучей (диффузное поле + влияние объектов)
-    rayCount: 256,       // сколько лучей выпускать за прогон
-    rayOrder: 12,        // максимум отражений на луч
-    scatter: 0.3,        // доля диффузного рассеяния при отражении
-    receiver: 0.4,       // радиус приёмника, м
-    traceHz: 12,         // как часто пересчитывать трассировку
-    track: null,         // id встроенного трека
+    fov: 60,
   },
   movement: {
-    mode: 'orbit',       // orbit | walk | drone
+    mode: 'orbit',
     walkSpeed: 1.6,
     runSpeed: 3.6,
     droneSpeed: 2.2,
@@ -127,6 +81,41 @@ export const DEFAULT_STATE = {
     eyeHeight: 1.65,
     headBob: true,
     collide: true,
+  },
+  audio: {
+    enabled: false,
+    master: 0.7,
+    signal: 'pink',
+    freq: 440,
+    track: null,
+
+    // физика восприятия
+    itd: true,
+    shadow: true,
+    pinna: true,
+    air: true,
+    doppler: true,
+    dopplerAmount: 1.0,
+    occlusion: true,
+
+    // ранние отражения
+    reflections: true,
+    order: 2,
+    reflectionGain: 1.0,
+
+    // диффузное поле
+    reverb: true,
+    reverbMode: 'convolution',   // convolution | fdn
+    reverbMix: 1.0,
+    damping: 0.5,                // только для FDN
+    rayCount: 1024,
+    irSeconds: 2.5,
+    binMs: 4,
+    receiver: 0.5,
+    simInterval: 3,              // с, как часто пересчитывать поле
+    simMoveThreshold: 0.6,       // м, после какого смещения пересчитать
+
+    minDistance: 0.3,
   },
 }
 
@@ -160,6 +149,7 @@ export function patch(obj) {
 /** Заменить всё состояние (пресет, загрузка файла). */
 export function replaceState(next) {
   state = mergeDeep(clone(DEFAULT_STATE), next)
+  if (next && Array.isArray(next.objects)) state.objects = clone(next.objects)
   notify('*', state)
 }
 
@@ -186,9 +176,43 @@ function mergeDeep(base, extra) {
   return base
 }
 
-/* ---------- сохранение ---------- */
+/* ---------------- пресеты помещений ---------------- */
 
-const LS_KEY = 'd3sound.scene.v1'
+/** Применить пресет: габариты, конструкции, среда и обстановка. */
+export function applyRoomPreset(key, { withFurniture = true } = {}) {
+  const p = ROOM_PRESETS[key]
+  if (!p) return false
+  state.room.preset = key
+  state.room.width = p.width
+  state.room.depth = p.depth
+  state.room.height = p.height
+  state.room.walls = p.walls
+  state.room.floor = p.floor
+  state.room.ceiling = p.ceiling
+  if (p.air && AIR_PRESETS[p.air]) {
+    const a = AIR_PRESETS[p.air]
+    state.room.airPreset = p.air
+    state.room.temperature = a.temperature
+    state.room.humidity = a.humidity
+    state.room.pressure = a.pressure
+    state.room.altitude = Math.round(altitudeFromPressure(a.pressure))
+  }
+  if (withFurniture) state.objects = presetObjects(key)
+  // источник и слушатель — внутрь комнаты
+  const hx = p.width / 2 - 0.4, hz = p.depth / 2 - 0.4
+  state.source.x = clamp(state.source.x, -hx, hx)
+  state.source.z = clamp(state.source.z, -hz, hz)
+  state.source.y = Math.min(state.source.y, p.height - 0.3)
+  state.listener.x = clamp(state.listener.x, -hx, hx)
+  state.listener.z = clamp(state.listener.z, -hz, hz)
+  state.listener.y = Math.min(state.listener.y, p.height - 0.3)
+  notify('*', state)
+  return true
+}
+
+/* ---------------- сохранение ---------------- */
+
+const LS_KEY = 'd3sound.scene.v2'
 
 export function saveLocal() { localStorage.setItem(LS_KEY, JSON.stringify(state)) }
 
@@ -226,14 +250,11 @@ export function importJSON() {
   input.click()
 }
 
-/* ---------- производные величины (простая физика) ---------- */
+/* ---------------- воздух и акустика помещения ---------------- */
 
 let airCache = { key: '', model: null }
 
-/**
- * Модель воздуха для комнаты: скорость звука, плотность, импеданс, поглощение.
- * Пересчитывается только при изменении параметров среды.
- */
+/** Модель воздуха: скорость звука, плотность, импеданс, поглощение по полосам. */
 export function airOf(room) {
   const r = room || state.room
   const t = r.temperature ?? 20
@@ -244,23 +265,44 @@ export function airOf(room) {
   return airCache.model
 }
 
-/** Скорость звука в воздухе, м/с (температура, влажность, давление). */
+/** Скорость звука, м/с. */
 export function speedOfSound(room) {
   if (typeof room === 'number') return airOf({ ...state.room, temperature: room }).c
   return airOf(room).c
 }
 
-/** Оценка RT60 по Сэбину — предварительная, без частотной зависимости. */
-export function sabineRT60(room) {
+/** Площади ограждений комнаты, м². */
+export function roomSurfaces(room) {
   const r = room || state.room
-  const V = r.width * r.depth * r.height
-  const aWalls = (MATERIALS[r.walls] || {}).alpha ?? 0.1
-  const aFloor = (MATERIALS[r.floor] || {}).alpha ?? 0.1
-  const aCeil = (MATERIALS[r.ceiling] || {}).alpha ?? 0.1
-  const sWalls = 2 * r.width * r.height + 2 * r.depth * r.height
-  const sFloor = r.width * r.depth
-  const A = sWalls * aWalls + sFloor * aFloor + sFloor * aCeil
-  return A > 0 ? 0.161 * V / A : 0
+  return {
+    walls: 2 * r.width * r.height + 2 * r.depth * r.height,
+    floor: r.width * r.depth,
+    ceiling: r.width * r.depth,
+    volume: r.width * r.depth * r.height,
+  }
+}
+
+/**
+ * Оценка RT60 по Сэбину для полосы (по умолчанию 500 Гц) с учётом мебели.
+ * Быстрая проверка «на пальцах»: точный расчёт даёт симуляция.
+ */
+export function sabineRT60(room, bandIndex = 2, objects = null) {
+  const r = room || state.room
+  const s = roomSurfaces(r)
+  const abs = (key) => (MATERIALS[key] || MATERIALS.drywall).absorption[bandIndex]
+  let A = s.walls * abs(r.walls) + s.floor * abs(r.floor) + s.ceiling * abs(r.ceiling)
+  const list = objects || state.objects || []
+  for (const o of list) {
+    if (o.visible === false) continue
+    const area = 2 * (o.size.x * o.size.y + o.size.x * o.size.z + o.size.y * o.size.z)
+    A += area * abs(o.material)
+  }
+  return A > 0 ? 0.161 * s.volume / A : 0
+}
+
+/** RT60 по всем полосам. */
+export function sabineBands(room) {
+  return BANDS.map((_, i) => sabineRT60(room, i))
 }
 
 /** Первые собственные (модальные) частоты комнаты. */
@@ -278,14 +320,14 @@ export function roomModes(room, count = 5) {
   return out.sort((a, b) => a.f - b.f).slice(0, count)
 }
 
-/* ---------- объекты сцены ---------- */
+/* ---------------- объекты сцены ---------------- */
 
 export const OBJECT_DEFAULTS = {
-  box:      { size: { x: 1, y: 1, z: 1 },       name: 'Куб' },
-  panel:    { size: { x: 1.2, y: 1.2, z: 0.08 }, name: 'Панель' },
-  sphere:   { size: { x: 0.8, y: 0.8, z: 0.8 },  name: 'Сфера' },
-  cylinder: { size: { x: 0.6, y: 1.4, z: 0.6 },  name: 'Цилиндр' },
-  cone:     { size: { x: 0.8, y: 1.2, z: 0.8 },  name: 'Конус' },
+  box: { size: { x: 1, y: 1, z: 1 }, name: 'Куб', material: 'woodSolid' },
+  panel: { size: { x: 1.2, y: 1.2, z: 0.08 }, name: 'Панель', material: 'acoustic' },
+  sphere: { size: { x: 0.8, y: 0.8, z: 0.8 }, name: 'Сфера', material: 'plastic' },
+  cylinder: { size: { x: 0.6, y: 1.4, z: 0.6 }, name: 'Цилиндр', material: 'woodSolid' },
+  cone: { size: { x: 0.8, y: 1.2, z: 0.8 }, name: 'Конус', material: 'plastic' },
 }
 
 function nextObjectId() {
@@ -297,7 +339,7 @@ function nextObjectId() {
   return 'obj' + (max + 1)
 }
 
-/** Добавить примитив. Возвращает созданный объект. */
+/** Добавить примитив. */
 export function addObject(type = 'box', overrides = {}) {
   const def = OBJECT_DEFAULTS[type] || OBJECT_DEFAULTS.box
   const n = state.objects.length
@@ -315,7 +357,7 @@ export function addObject(type = 'box', overrides = {}) {
     rot: { x: 0, y: 0, z: 0 },
     size: { ...def.size },
     color: '#8b93a5',
-    material: 'drywall',
+    material: def.material,
     opacity: 1,
     wireframe: false,
     visible: true,
@@ -356,7 +398,8 @@ export function clearObjects() {
   notify('objects', state.objects)
 }
 
-/** Сообщить об изменении объекта (после правки полей напрямую). */
 export function touchObjects() { notify('objects', state.objects) }
 
 function round3(v) { return Math.round(v * 1000) / 1000 }
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v }

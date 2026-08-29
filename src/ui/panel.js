@@ -1,14 +1,33 @@
 import {
-  MATERIALS, ROOM_PRESETS, LIGHT_PRESETS, OBJECT_DEFAULTS, AIR_PRESETS,
-  pressureFromAltitude, altitudeFromPressure,
+  MATERIALS, BANDS, ROOM_PRESETS, LIGHT_PRESETS, OBJECT_DEFAULTS, AIR_PRESETS,
+  pressureFromAltitude, altitudeFromPressure, applyRoomPreset, materialGroups,
   getState, get, set, patch, addObject, removeObject, duplicateObject, clearObjects, objectIndex,
-  saveLocal, loadLocal, resetState, exportJSON, importJSON,
+  saveLocal, loadLocal, resetState, exportJSON, importJSON, sabineRT60,
 } from '../state.js'
 import { folder, slider, select, toggle, color, text, buttons, note, el, refreshAll, group, disposeGroup } from './controls.js'
 import { SIGNALS } from '../audio/signals.js'
 import { TRACKS } from '../audio/tracks.js'
 
-const materialOptions = Object.fromEntries(Object.entries(MATERIALS).map(([k, m]) => [k, `${m.label} · α=${m.alpha}`]))
+const materialOptions = (() => {
+  const out = {}
+  for (const list of Object.values(materialGroups())) {
+    for (const [key, label] of list) out[key] = label + ' · a500 ' + MATERIALS[key].absorption[2]
+  }
+  return out
+})()
+
+/** Полная карточка материала: поглощение по октавам, изоляция, конструкция. */
+function describeMaterial(key) {
+  const m = MATERIALS[key]
+  if (!m) return ''
+  const fmt = (arr, digits) => arr.map((v) => v.toFixed(digits)).join(' ')
+  return '<b>' + m.label + '</b><br>' + m.construction + '<br>'
+    + '<span class="mono">&alpha; ' + fmt(m.absorption, 2) + '</span><br>'
+    + '<span class="mono">s ' + fmt(m.scattering, 2) + '</span><br>'
+    + '<span class="mono">R ' + m.transmission.map((v) => Math.round(v)).join(' ') + ' дБ</span><br>'
+    + '<span class="dim">полосы 125 250 500 1к 2к 4к 8к Гц · '
+    + m.density + ' кг/м³ · ' + Math.round(m.thickness * 1000) + ' мм</span>'
+}
 
 const TYPE_LABELS = {
   box: 'Куб / ящик',
@@ -31,29 +50,74 @@ export function buildPanel(root, api) {
   /* ------------------------- комната ------------------------- */
   const room = folder(root, 'Комната', '🏠', true)
 
+  const presetNote = note(room, '')
+  const renderPresetNote = () => {
+    const p = ROOM_PRESETS[get('room.preset')]
+    presetNote.innerHTML = p
+      ? '<b>' + p.label + '</b> · ' + p.width + '×' + p.depth + '×' + p.height + ' м<br>' + p.construction
+      : 'Своя комната: габариты и конструкции заданы вручную.'
+  }
   select(room, {
-    label: 'Пресет', path: 'room.preset',
-    options: { custom: 'Свой', ...Object.fromEntries(Object.entries(ROOM_PRESETS).map(([k, p]) => [k, p.label])) },
+    label: 'Помещение', path: 'room.preset',
+    options: { custom: 'Своё', ...Object.fromEntries(Object.entries(ROOM_PRESETS).map(([k, p]) => [k, p.label])) },
     onChange: (key) => {
-      const p = ROOM_PRESETS[key]
-      if (!p) return
-      patch({
-        'room.width': p.width, 'room.depth': p.depth, 'room.height': p.height,
-        'room.walls': p.walls, 'room.floor': p.floor, 'room.ceiling': p.ceiling,
-      })
+      if (!ROOM_PRESETS[key]) return
+      api.selectObject(null)
+      applyRoomPreset(key, { withFurniture: true })
       api.fitScene()
+      renderPresetNote()
       refreshAll()
     },
   })
+  buttons(room, [
+    {
+      label: 'Только комната', title: 'Габариты и конструкции без мебели',
+      onClick: () => {
+        const key = get('room.preset')
+        if (!ROOM_PRESETS[key]) return
+        api.selectObject(null)
+        applyRoomPreset(key, { withFurniture: false })
+        api.fitScene(); refreshAll()
+      },
+    },
+    {
+      label: 'Обставить', title: 'Вернуть обстановку пресета',
+      onClick: () => {
+        const key = get('room.preset')
+        if (!ROOM_PRESETS[key]) return
+        api.selectObject(null)
+        applyRoomPreset(key, { withFurniture: true })
+        refreshAll()
+      },
+    },
+  ])
+  renderPresetNote()
 
   const markCustom = () => set('room.preset', 'custom')
   slider(room, { label: 'Ширина, м', path: 'room.width', min: 1, max: 60, step: 0.1, onChange: markCustom })
   slider(room, { label: 'Глубина, м', path: 'room.depth', min: 1, max: 60, step: 0.1, onChange: markCustom })
   slider(room, { label: 'Высота, м', path: 'room.height', min: 1.8, max: 30, step: 0.1, onChange: markCustom })
 
-  select(room, { label: 'Стены', path: 'room.walls', options: materialOptions, onChange: markCustom })
-  select(room, { label: 'Пол', path: 'room.floor', options: materialOptions, onChange: markCustom })
-  select(room, { label: 'Потолок', path: 'room.ceiling', options: materialOptions, onChange: markCustom })
+  const wallInfo = note(room, '')
+  select(room, {
+    label: 'Стены', path: 'room.walls', options: materialOptions,
+    onChange: () => { markCustom(); wallInfo.innerHTML = describeMaterial(get('room.walls')) },
+  })
+  wallInfo.innerHTML = describeMaterial(get('room.walls'))
+
+  const floorInfo = note(room, '')
+  select(room, {
+    label: 'Пол', path: 'room.floor', options: materialOptions,
+    onChange: () => { markCustom(); floorInfo.innerHTML = describeMaterial(get('room.floor')) },
+  })
+  floorInfo.innerHTML = describeMaterial(get('room.floor'))
+
+  const ceilInfo = note(room, '')
+  select(room, {
+    label: 'Потолок', path: 'room.ceiling', options: materialOptions,
+    onChange: () => { markCustom(); ceilInfo.innerHTML = describeMaterial(get('room.ceiling')) },
+  })
+  ceilInfo.innerHTML = describeMaterial(get('room.ceiling'))
   toggle(room, { label: 'Рисовать потолок', path: 'room.ceilingVisible' })
   slider(room, { label: 'Прозр. стен', path: 'room.wallOpacity', min: 0, max: 1, step: 0.01 })
 
@@ -320,16 +384,27 @@ export function buildPanel(root, api) {
   select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (30 путей)' }, onChange: (v) => set('audio.order', Number(v)) })
   slider(phys, { label: 'Уровень отраж.', path: 'audio.reflectionGain', min: 0, max: 2, step: 0.01 })
   slider(phys, { label: 'Доплер ×', path: 'audio.dopplerAmount', min: 0, max: 4, step: 0.05 })
-  toggle(phys, { label: 'Трассировка лучей', path: 'audio.rays' })
-  slider(phys, { label: 'Лучей', path: 'audio.rayCount', min: 32, max: 1024, step: 32 })
-  slider(phys, { label: 'Отскоков', path: 'audio.rayOrder', min: 1, max: 16, step: 1 })
-  slider(phys, { label: 'Рассеяние', path: 'audio.scatter', min: 0, max: 1, step: 0.01 })
-  slider(phys, { label: 'Приёмник, м', path: 'audio.receiver', min: 0.1, max: 1.5, step: 0.05 })
-  slider(phys, { label: 'Пересчёт, Гц', path: 'audio.traceHz', min: 1, max: 60, step: 1 })
+  toggle(phys, { label: 'Преграды', path: 'audio.occlusion' })
   toggle(phys, { label: 'Реверберация', path: 'audio.reverb' })
+  select(phys, {
+    label: 'Хвост', path: 'audio.reverbMode',
+    options: { convolution: 'Свёртка (симуляция)', fdn: 'FDN (эконом)' },
+  })
   slider(phys, { label: 'Кол-во реверба', path: 'audio.reverbMix', min: 0, max: 2, step: 0.01 })
-  slider(phys, { label: 'Демпфирование', path: 'audio.damping', min: 0, max: 1, step: 0.01 })
+  slider(phys, { label: 'Демпфирование (FDN)', path: 'audio.damping', min: 0, max: 1, step: 0.01 })
   slider(phys, { label: 'Мин. дистанция', path: 'audio.minDistance', min: 0.05, max: 2, step: 0.05 })
+
+  const sim = folder(root, 'Симуляция поля', '🌐', false)
+  note(sim, 'Частицы летят из источника и отражаются, пока энергия не рассеется — сотни отражений на луч. '
+    + 'Из накопленной энергии по октавам собирается импульсная характеристика; она подменяется в свёртке '
+    + 'с плавным переходом. Стены и мебель звук не пропускают: энергия попадает в приёмник только при прямой видимости.')
+  slider(sim, { label: 'Частиц', path: 'audio.rayCount', min: 128, max: 4096, step: 128 })
+  slider(sim, { label: 'Длина ИХ, с', path: 'audio.irSeconds', min: 0.5, max: 5, step: 0.1 })
+  slider(sim, { label: 'Шаг ИХ, мс', path: 'audio.binMs', min: 1, max: 10, step: 1 })
+  slider(sim, { label: 'Приёмник, м', path: 'audio.receiver', min: 0.2, max: 1.5, step: 0.05 })
+  slider(sim, { label: 'Пересчёт, с', path: 'audio.simInterval', min: 0.5, max: 15, step: 0.5 })
+  slider(sim, { label: 'Порог смещения, м', path: 'audio.simMoveThreshold', min: 0.1, max: 3, step: 0.1 })
+  buttons(sim, [{ label: 'Пересчитать поле', accent: true, onClick: () => api.rebuildField() }])
   note(phys, 'Прямой путь и зеркальные отражения считаются каждый кадр, диффузное поле — трассировкой лучей: они отражаются от стен и расставленных объектов, а RT60 берётся из реальной кривой затухания энергии.')
 
   /* ------------------------- сцена ------------------------- */

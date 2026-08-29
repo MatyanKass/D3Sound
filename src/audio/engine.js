@@ -1,23 +1,28 @@
 /**
- * D3Sound Engine v2 — собственный движок объёмного звука с трассировкой лучей.
+ * D3Sound Engine v3 — гибридный движок пространственного звука.
  *
- * Граф:
- *   сигнал → [d3-spatializer] ─ выход 0 (стерео: прямой + отражения) → сухая шина
- *                             └ выход 1 (моно посыл) → [d3-reverb] → мокрая шина
- *   шины → мастер → лимитер → выход
+ *   сигнал ─┬─→ [d3-spatializer] → прямой звук и ранние отражения (бинаурально)
+ *           ├─→ [свёртка A/B]    → диффузное поле из симуляции (переключение с кроссфейдом)
+ *           └─→ [d3-reverb FDN]  → запасной синтетический хвост (режим «эконом»)
+ *                                  всё → мастер → лимитер → выход
  *
- * Поле отражений собирается из трёх источников:
- *   1) прямой путь — каждый кадр, с проверкой перекрытия объектами;
- *   2) зеркальные источники 1–2 порядка — каждый кадр, точные задержки (доплер);
- *   3) трассировка 128–512 лучей — фоново, даёт диффузное поле, влияние объектов
- *      и честный RT60 из кривой затухания энергии.
+ * Каждый кадр считаются: прямой путь (с преградами и дифракцией) и зеркальные
+ * отражения 1–2 порядка — по октавным полосам, с точными задержками, поэтому
+ * работают локализация и доплер.
+ *
+ * Раз в несколько секунд (или после движения) в Worker уходит энергетическая
+ * симуляция: сотни отражений на луч, пока звук не рассеется. Из её гистограммы
+ * строится бинауральная импульсная характеристика, которая подменяется в
+ * свёрточном ревербераторе с плавным переходом.
  */
 import spatializerSrc from './worklets/spatializer.js?raw'
 import reverbSrc from './worklets/reverb.js?raw'
-import { computeImagePaths, binauralTaps, reverbSend } from './physics.js'
+import { computeDirect, computeImagePaths, binauralTaps, reverbSend } from './physics.js'
 import { buildAcousticScene } from './geometry.js'
-import { traceScene, directPath } from './raytracer.js'
-import { sabineRT60, airOf } from '../state.js'
+import { simulate } from './simulation.js'
+import { buildIR } from './ir.js'
+import { BANDS } from './materials.js'
+import { airOf } from '../state.js'
 import { createSignalNode, decodeFile, impulseBuffer } from './signals.js'
 import { trackUrl } from './tracks.js'
 
@@ -27,40 +32,54 @@ const MAX_TAPS = 64
 export function createEngine() {
   let ctx = null
   let spat = null
-  let reverb = null
+  let fdn = null
   let master = null
   let dry = null
-  let wet = null
+  let wetFdn = null
   let limiter = null
   let analyser = null
   let levelBuf = null
+  let srcBus = null
   let signal = null
   let fileBuffer = null
   let fileName = null
+  let impulse = null
   let ready = false
   let starting = false
 
-  // геометрия и трассировка
+  // свёртка: два узла с кроссфейдом
+  const conv = { a: null, b: null, gainA: null, gainB: null, active: 'a', seconds: 0, peak: 0 }
+
+  // геометрия и симуляция
   let scene = null
   let sceneDirty = true
-  let trace = null
-  let traceAcc = 0
-  let traceSeed = 1
-  let lastTracePos = null
+  let worker = null
+  let workerBroken = false
+  let simPending = false
+  let simId = 0
+  let lastSimAt = -1e9
+  let lastSimPos = null
+  let lastSimYaw = 0
+  let simStats = null
+  let rayScale = 1
+  let rt60Bands = null
+  let raySamples = []
 
-  // доплер
   const baselines = new Map()
   let doppler = 0
   let lastDirectDelay = null
 
   const trackCache = new Map()
-  let impulse = null
+  let lastImagePaths = []
   let metrics = {
     paths: 0, doppler: 0, rt60: 0, latency: 0, level: -120,
-    state: 'выкл', sampleRate: 0, fileName: null, rays: 0, traceMs: 0, occlusion: 0,
+    state: 'выкл', sampleRate: 0, fileName: null, occlusionDb: 0,
+    irSeconds: 0, simMs: 0, rays: 0, avgBounces: 0,
   }
-  let lastImagePaths = []
-  let lastSamples = []
+
+  /* ------------------------------------------------------------------ */
+  /*  запуск                                                             */
+  /* ------------------------------------------------------------------ */
 
   async function ensure(state) {
     if (ready || starting) return ready
@@ -78,7 +97,7 @@ export function createEngine() {
         channelCountMode: 'explicit',
         channelInterpretation: 'speakers',
       })
-      reverb = new AudioWorkletNode(ctx, 'd3-reverb', {
+      fdn = new AudioWorkletNode(ctx, 'd3-reverb', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],
@@ -86,10 +105,17 @@ export function createEngine() {
         channelCountMode: 'explicit',
       })
 
+      srcBus = ctx.createGain()
       dry = ctx.createGain()
-      wet = ctx.createGain()
+      wetFdn = ctx.createGain()
+      wetFdn.gain.value = 0
       master = ctx.createGain()
       master.gain.value = 0
+
+      conv.a = ctx.createConvolver(); conv.a.normalize = false
+      conv.b = ctx.createConvolver(); conv.b.normalize = false
+      conv.gainA = ctx.createGain(); conv.gainA.gain.value = 0
+      conv.gainB = ctx.createGain(); conv.gainB.gain.value = 0
 
       limiter = ctx.createDynamicsCompressor()
       limiter.threshold.value = -3
@@ -102,8 +128,11 @@ export function createEngine() {
       analyser.fftSize = 1024
       levelBuf = new Float32Array(analyser.fftSize)
 
+      srcBus.connect(spat)
+      srcBus.connect(conv.a).connect(conv.gainA).connect(master)
+      srcBus.connect(conv.b).connect(conv.gainB).connect(master)
       spat.connect(dry, 0).connect(master)
-      spat.connect(reverb, 1).connect(wet).connect(master)
+      spat.connect(fdn, 1).connect(wetFdn).connect(master)
       master.connect(limiter).connect(ctx.destination)
       limiter.connect(analyser)
 
@@ -126,7 +155,7 @@ export function createEngine() {
       freq: state?.audio?.freq || 440,
       buffer: type === 'file' ? fileBuffer : null,
     })
-    signal.node.connect(spat)
+    signal.node.connect(srcBus)
   }
 
   async function loadFile(file, state) {
@@ -138,7 +167,6 @@ export function createEngine() {
     return { name: fileName, duration: fileBuffer.duration }
   }
 
-  /** Встроенный трек: качаем, декодируем, ставим как сигнал. */
   async function loadTrack(track, state) {
     await ensure(state)
     if (!ctx) return null
@@ -155,19 +183,166 @@ export function createEngine() {
     return { name: track.name, duration: buffer.duration }
   }
 
-  /** Комната или объекты изменились — пересобрать геометрию для трассировки. */
+  function fireImpulse(state) {
+    if (!ready || !ctx) { ensure(state); return false }
+    if (ctx.state === 'suspended') ctx.resume()
+    if (!impulse) impulse = impulseBuffer(ctx)
+    const src = ctx.createBufferSource()
+    src.buffer = impulse
+    const g = ctx.createGain()
+    g.gain.value = 1.6
+    src.connect(g).connect(srcBus)
+    src.onended = () => { try { src.disconnect(); g.disconnect() } catch {} }
+    src.start(ctx.currentTime)
+    return true
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  геометрия и фоновая симуляция                                      */
+  /* ------------------------------------------------------------------ */
+
   function invalidateGeometry() { sceneDirty = true }
 
   function ensureScene(state) {
     if (sceneDirty || !scene) {
       scene = buildAcousticScene(state)
       sceneDirty = false
-      trace = null
+      lastSimPos = null          // геометрия сменилась — пересчитать поле
     }
     return scene
   }
 
-  /** Кадровое обновление: геометрия → параметры DSP. */
+  function ensureWorker() {
+    if (worker || workerBroken) return worker
+    try {
+      worker = new Worker(new URL('./sim.worker.js', import.meta.url), { type: 'module' })
+      worker.onmessage = (e) => onSimResult(e.data)
+      worker.onerror = (e) => {
+        console.warn('[d3sound] Worker недоступен, симуляция пойдёт в главном потоке:', e.message)
+        workerBroken = true
+        worker = null
+        simPending = false
+      }
+    } catch (e) {
+      workerBroken = true
+      worker = null
+    }
+    return worker
+  }
+
+  function simulationParams(state) {
+    const au = state.audio
+    return {
+      rays: Math.max(96, Math.round(au.rayCount * rayScale)),
+      irSeconds: au.irSeconds,
+      receiver: au.receiver,
+      binMs: au.binMs || 4,
+      minOrder: au.reflections ? 2 : 1,
+      sampleRays: state.visual.rayPaths ? 24 : 0,
+      seed: ++simId,
+    }
+  }
+
+  function requestSimulation(state, S, L, air, force = false) {
+    const au = state.audio
+    const now = ctx ? ctx.currentTime : 0
+    if (simPending) return
+    const moved = !lastSimPos
+      || dist2(lastSimPos.L, L) > au.simMoveThreshold ** 2
+      || dist2(lastSimPos.S, S) > au.simMoveThreshold ** 2
+      || Math.abs(angleDiff(lastSimYaw, state.listener.yaw)) > 35
+    const due = now - lastSimAt > (au.simInterval || 3)
+    if (!force && !moved && !due) return
+    if (now - lastSimAt < 0.6) return
+
+    const airDb = BANDS.map((f) => air.alphaAt(f))
+    const params = simulationParams(state)
+    const irOpts = {
+      sampleRate: ctx.sampleRate,
+      headSize: state.listener.headSize,
+      c: air.c,
+      yaw: state.listener.yaw,
+      pitch: state.listener.pitch,
+      maxSeconds: au.irSeconds,
+      seed: 991 + simId,
+    }
+
+    lastSimAt = now
+    lastSimPos = { L: [...L], S: [...S] }
+    lastSimYaw = state.listener.yaw
+
+    const w = ensureWorker()
+    if (w) {
+      simPending = true
+      w.postMessage({
+        type: 'run', id: simId, scene, S, L, c: air.c, airDb,
+        sim: params, ir: irOpts, wantSamples: params.sampleRays > 0,
+      })
+      return
+    }
+
+    // запасной путь: считаем на месте (кадр просядет, зато звук будет)
+    try {
+      const sim = simulate(scene, S, L, air.c, airDb, params)
+      const ir = buildIR(sim, { ...irOpts, scale: 2 / params.receiver })
+      onSimResult({
+        type: 'ir', id: simId, left: ir.left, right: ir.right,
+        seconds: ir.seconds, peak: ir.peak, empty: ir.empty,
+        rt60: Array.from(sim.rt60), stats: sim.stats, samples: sim.samples,
+      })
+    } catch (e) {
+      console.error('[d3sound] симуляция не удалась:', e)
+    }
+  }
+
+  function onSimResult(msg) {
+    simPending = false
+    if (!msg || msg.type !== 'ir') {
+      if (msg && msg.type === 'error') console.error('[d3sound] симуляция:', msg.message)
+      return
+    }
+    rt60Bands = msg.rt60
+    simStats = msg.stats
+    // держим расчёт в бюджете: если прогон затянулся, следующий будет легче
+    if (msg.stats && msg.stats.ms > 0) {
+      const target = 250
+      const desired = clamp(rayScale * (target / msg.stats.ms), 0.15, 1)
+      rayScale += (desired - rayScale) * 0.5
+    }
+    if (msg.samples && msg.samples.length) raySamples = msg.samples
+    conv.seconds = msg.seconds
+    conv.peak = msg.peak
+    if (msg.empty || !ctx) return
+
+    const len = msg.left.length
+    const buffer = ctx.createBuffer(2, len, ctx.sampleRate)
+    buffer.copyToChannel(msg.left, 0)
+    buffer.copyToChannel(msg.right, 1)
+
+    // подменяем незанятый узел и уводим кроссфейд
+    const useA = conv.active !== 'a'
+    const target = useA ? conv.a : conv.b
+    const gTarget = useA ? conv.gainA : conv.gainB
+    const gOther = useA ? conv.gainB : conv.gainA
+    target.buffer = buffer
+    conv.active = useA ? 'a' : 'b'
+
+    const t = ctx.currentTime
+    const fade = 0.35
+    gTarget.gain.cancelScheduledValues(t)
+    gOther.gain.cancelScheduledValues(t)
+    gTarget.gain.setValueAtTime(gTarget.gain.value, t)
+    gOther.gain.setValueAtTime(gOther.gain.value, t)
+    gTarget.gain.linearRampToValueAtTime(currentWetTarget, t + fade)
+    gOther.gain.linearRampToValueAtTime(0, t + fade)
+  }
+
+  let currentWetTarget = 1
+
+  /* ------------------------------------------------------------------ */
+  /*  кадр                                                               */
+  /* ------------------------------------------------------------------ */
+
   function tick(dt, state) {
     const au = state.audio
     ensureScene(state)
@@ -179,7 +354,6 @@ export function createEngine() {
       lastImagePaths = []
       return metrics
     }
-
     if (!ready) { ensure(state); return metrics }
     if (ctx.state === 'suspended') ctx.resume()
 
@@ -188,84 +362,46 @@ export function createEngine() {
     const S = [state.source.x, state.source.y, state.source.z]
     const L = [state.listener.x, state.listener.y, state.listener.z]
 
-    /* --- 1. прямой путь --- */
-    const direct = directPath(scene, S, L, c, au.minDistance)
-    const paths = [{
-      order: 0, delay: direct.delay, dist: direct.dist,
-      gain: direct.gain, dir: direct.dir, alpha: 0,
-    }]
-
-    /* --- 2. зеркальные источники --- */
+    /* --- прямой путь и зеркальные отражения --- */
+    const direct = computeDirect(state, scene, air)
+    const paths = [direct]
     if (au.reflections) {
-      const img = computeImagePaths(state, scene, au.order || 1)
-      lastImagePaths = img.paths
-      for (const p of img.paths) paths.push(p)
+      lastImagePaths = computeImagePaths(state, scene, air, au.order || 1)
+      for (const p of lastImagePaths) paths.push(p)
     } else {
       lastImagePaths = []
     }
 
-    /* --- 3. трассировка лучей (фоново, по таймеру) --- */
-    if (au.rays) {
-      traceAcc += dt
-      const period = 1 / Math.max(1, au.traceHz || 12)
-      const moved = !lastTracePos || dist2(lastTracePos.L, L) > 0.0025 || dist2(lastTracePos.S, S) > 0.0025
-      if (!trace || (traceAcc >= period && moved)) {
-        traceAcc = 0
-        lastTracePos = { L: [...L], S: [...S] }
-        trace = traceScene(scene, S, L, c, {
-          rays: au.rayCount,
-          order: au.rayOrder,
-          scatter: au.scatter,
-          receiver: au.receiver,
-          minOrder: au.reflections ? 2 : 1,
-          seed: traceSeed++,
-        })
-        lastSamples = trace.samples
-      }
-      if (trace) {
-        for (const t of trace.taps) {
-          paths.push({ order: 2, delay: t.delay, gain: t.gain * (au.reflectionGain || 1), dir: t.dir, alpha: t.alpha })
-        }
-      }
-    } else {
-      trace = null
-      lastSamples = []
-    }
-
-    /* --- 4. бинауральные отводы --- */
     let taps = binauralTaps(paths, state, air)
     applyDoppler(taps, au, dt)
     if (taps.length > MAX_TAPS) {
       const head = taps[0]
-      const rest = taps.slice(1).sort((a, b) => (b.gl + b.gr) - (a.gl + a.gr)).slice(0, MAX_TAPS - 1)
-      taps = [head, ...rest]
+      taps = [head, ...taps.slice(1).sort((a, b) => b.energy - a.energy).slice(0, MAX_TAPS - 1)]
     }
 
+    const useConvolution = au.reverbMode !== 'fdn' && au.reverb
     spat.port.postMessage({
       type: 'taps',
-      taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, fl: t.fl, fr: t.fr, notch: t.notch, notchDb: t.notchDb })),
-      send: au.reverb ? reverbSend(state).level * au.reverbMix : 0,
+      taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, notch: t.notch, notchDb: t.notchDb })),
+      send: !useConvolution && au.reverb ? reverbSend(state).level * au.reverbMix : 0,
       doppler: !!au.doppler,
     })
 
-    /* --- 5. поздняя реверберация --- */
-    const rt60Sabine = Math.max(0.08, sabineRT60(state.room))
-    const rt60Rays = (trace && trace.late.rt60) || null
-    const rt60 = clamp(rt60Rays || rt60Sabine, 0.06, 12)
-    const send = reverbSend(state)
-    const base = Math.max(0.004, send.meanFreePath / c) * ctx.sampleRate
-    const delays = LINE_RATIOS.map((r, i) => Math.round(base * r) + i * 7 + 11)
-    reverb.port.postMessage({
-      type: 'params',
-      delays,
-      rt60,
-      damp: 0.06 + 0.9 * (1 - au.damping),
-      predelay: Math.max(1, Math.round((send.meanFreePath / c) * 0.5 * ctx.sampleRate)),
-      wet: 1,
-    })
+    /* --- поле: свёртка или запасной FDN --- */
+    currentWetTarget = useConvolution ? au.reverbMix : 0
+    if (useConvolution) {
+      requestSimulation(state, S, L, air)
+      const active = conv.active === 'a' ? conv.gainA : conv.gainB
+      active.gain.setTargetAtTime(currentWetTarget, ctx.currentTime, 0.2)
+      wetFdn.gain.setTargetAtTime(0, ctx.currentTime, 0.1)
+    } else {
+      conv.gainA.gain.setTargetAtTime(0, ctx.currentTime, 0.1)
+      conv.gainB.gain.setTargetAtTime(0, ctx.currentTime, 0.1)
+      wetFdn.gain.setTargetAtTime(au.reverb ? 1 : 0, ctx.currentTime, 0.1)
+      updateFdn(state, air)
+    }
 
     dry.gain.setTargetAtTime(1, ctx.currentTime, 0.02)
-    wet.gain.setTargetAtTime(au.reverb ? 1 : 0, ctx.currentTime, 0.05)
     master.gain.setTargetAtTime(au.master * state.source.gain, ctx.currentTime, 0.03)
 
     /* --- метрики --- */
@@ -288,11 +424,11 @@ export function createEngine() {
     metrics = {
       paths: taps.length,
       doppler: au.doppler ? doppler : 0,
-      rt60,
-      rt60Rays,
+      rt60: rt60Bands ? rt60Bands[2] : 0,
+      rt60Bands,
       latency: (ctx.baseLatency || 0) * 1000,
       level,
-      state: 'работает',
+      state: simPending ? 'считает поле' : 'работает',
       sampleRate: ctx.sampleRate,
       fileName,
       c,
@@ -302,18 +438,33 @@ export function createEngine() {
       alpha4k: air.alpha4k,
       alpha8k: air.alpha8k,
       arrivalMs: direct.delay * 1000,
-      rays: trace ? trace.stats.rays : 0,
-      traceMs: trace ? trace.stats.ms : 0,
-      traceTaps: trace ? trace.taps.length : 0,
-      occlusion: direct.occlusion,
+      occlusionDb: direct.occlusion ? direct.occlusion.attenuationDb : 0,
+      irSeconds: conv.seconds,
+      simMs: simStats ? simStats.ms : 0,
+      rays: simStats ? simStats.rays : 0,
+      rayScale: +rayScale.toFixed(2),
+      avgBounces: simStats ? simStats.avgBounces : 0,
+      deposits: simStats ? simStats.deposits : 0,
+      mode: useConvolution ? 'свёртка' : 'FDN',
     }
     return metrics
   }
 
-  /**
-   * Усиление доплера. Медленная «база» следует за задержкой, отклонение от неё
-   * (быстрое движение) умножается на коэффициент — при 1.0 физика честная.
-   */
+  function updateFdn(state, air) {
+    const au = state.audio
+    const send = reverbSend(state)
+    const rt = rt60Bands ? rt60Bands[2] : 1
+    const base = Math.max(0.004, send.meanFreePath / air.c) * ctx.sampleRate
+    fdn.port.postMessage({
+      type: 'params',
+      delays: LINE_RATIOS.map((r, i) => Math.round(base * r) + i * 7 + 11),
+      rt60: clamp(rt, 0.06, 12),
+      damp: 0.06 + 0.9 * (1 - au.damping),
+      predelay: Math.max(1, Math.round((send.meanFreePath / air.c) * 0.5 * ctx.sampleRate)),
+      wet: 1,
+    })
+  }
+
   function applyDoppler(taps, au, dt) {
     if (!au.doppler) { baselines.clear(); return }
     const amount = au.dopplerAmount ?? 1
@@ -321,7 +472,7 @@ export function createEngine() {
     const k = Math.min(1, dt / 0.35)
     for (let i = 0; i < taps.length; i++) {
       const t = taps[i]
-      if (t.order > 1) continue      // диффузные отводы не двигаем
+      if (t.order > 1) continue
       const mid = (t.dl + t.dr) / 2
       let base = baselines.get(i)
       if (base === undefined || Math.abs(base - mid) > 0.25) base = mid
@@ -333,21 +484,6 @@ export function createEngine() {
     }
   }
 
-  /** Одиночный хлопок: слышно, что звук доходит не мгновенно. */
-  function fireImpulse(state) {
-    if (!ready || !ctx) { ensure(state); return false }
-    if (ctx.state === 'suspended') ctx.resume()
-    if (!impulse) impulse = impulseBuffer(ctx)
-    const src = ctx.createBufferSource()
-    src.buffer = impulse
-    const g = ctx.createGain()
-    g.gain.value = 1.6
-    src.connect(g).connect(spat)
-    src.onended = () => { try { src.disconnect(); g.disconnect() } catch {} }
-    src.start(ctx.currentTime)
-    return true
-  }
-
   function stop() {
     if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
   }
@@ -355,16 +491,23 @@ export function createEngine() {
   return {
     tick,
     stop,
-    fireImpulse,
     loadFile,
     loadTrack,
+    fireImpulse,
     invalidateGeometry,
+    rebuildField: (state) => {
+      if (!ready) return
+      const air = airOf(state.room)
+      requestSimulation(state,
+        [state.source.x, state.source.y, state.source.z],
+        [state.listener.x, state.listener.y, state.listener.z], air, true)
+    },
     setSignal: (type, state) => { if (ready) setSignal(type, state) },
     get imagePaths() { return lastImagePaths },
-    get raySamples() { return lastSamples },
+    get raySamples() { return raySamples },
     get metrics() { return metrics },
     get context() { return ctx },
-    get nodes() { return { spat, reverb, dry, wet, master, limiter, signal } },
+    get nodes() { return { spat, fdn, dry, wetFdn, master, limiter, signal, srcBus, conv } },
   }
 }
 
@@ -373,9 +516,13 @@ function dist2(a, b) {
   return dx * dx + dy * dy + dz * dz
 }
 
+function angleDiff(a, b) {
+  let d = ((b - a + 180) % 360 + 360) % 360 - 180
+  return d
+}
+
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v }
 
-/** AudioWorklet грузим из blob: так работает и в dev, и в упакованном приложении. */
 async function addModuleFromSource(ctx, source) {
   const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
   try {
@@ -385,23 +532,15 @@ async function addModuleFromSource(ctx, source) {
   }
 }
 
-/**
- * Самопроверка DSP: рендерит воркл-узлы офлайн и возвращает измерения.
- * Не зависит от наличия звуковой карты — годится и для тестов, и для отладки.
- */
+/** Самопроверка DSP офлайн — не зависит от звуковой карты. */
 export async function selfTest(custom) {
   const fs = 48000
   const len = fs * 0.5
   const off = new OfflineAudioContext({ numberOfChannels: 2, length: len, sampleRate: fs })
   await addModuleFromSource(off, spatializerSrc)
-  await addModuleFromSource(off, reverbSrc)
 
   const spat = new AudioWorkletNode(off, 'd3-spatializer', {
     numberOfInputs: 1, numberOfOutputs: 2, outputChannelCount: [2, 1],
-    channelCount: 1, channelCountMode: 'explicit',
-  })
-  const rev = new AudioWorkletNode(off, 'd3-reverb', {
-    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
     channelCount: 1, channelCountMode: 'explicit',
   })
 
@@ -413,38 +552,30 @@ export async function selfTest(custom) {
   src.loop = true
   src.connect(spat)
   src.start()
-
-  const wetGain = off.createGain()
-  wetGain.gain.value = 1
   spat.connect(off.destination, 0)
-  spat.connect(rev, 1).connect(wetGain).connect(off.destination)
 
   spat.port.postMessage(custom || {
     type: 'taps',
-    taps: [{ dl: 0.0035, dr: 0.0028, gl: 0.35, gr: 1.0, fl: 3000, fr: 18000, notch: 0, notchDb: 0 }],
-    send: 0.35,
+    taps: [{ dl: 0.0035, dr: 0.0028, gl: [0.35, 0.3, 0.1], gr: [1, 0.9, 0.8], notch: 0, notchDb: 0 }],
+    send: 0,
     doppler: true,
   })
-  rev.port.postMessage({ type: 'params', delays: [520, 630, 760, 900, 1050, 1190, 1350, 1520], rt60: 1.2, damp: 0.4, predelay: 240, wet: 1 })
 
   const out = await off.startRendering()
   const L = out.getChannelData(0)
   const R = out.getChannelData(1)
-  const rms = (a, from, to) => {
+  const rms = (a) => {
     let s = 0
-    for (let i = from; i < to; i++) s += a[i] * a[i]
-    return Math.sqrt(s / (to - from))
+    for (let i = 0; i < a.length; i++) s += a[i] * a[i]
+    return Math.sqrt(s / a.length)
   }
   const firstNonZero = (a) => {
     for (let i = 0; i < a.length; i++) if (Math.abs(a[i]) > 1e-4) return i
     return -1
   }
   return {
-    rmsL: rms(L, 0, len),
-    rmsR: rms(R, 0, len),
-    onsetL: firstNonZero(L),
-    onsetR: firstNonZero(R),
+    rmsL: rms(L), rmsR: rms(R),
+    onsetL: firstNonZero(L), onsetR: firstNonZero(R),
     itdSamples: firstNonZero(L) - firstNonZero(R),
-    tailRms: rms(L, len - 2400, len),
   }
 }

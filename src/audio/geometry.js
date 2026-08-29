@@ -6,12 +6,16 @@
  * Формы: комната — коробка (луч всегда внутри), объекты — ориентированный
  * параллелепипед (куб, панель, конус), сфера, цилиндр.
  */
-import { MATERIALS } from '../state.js'
+import { MATERIALS, BAND_COUNT } from './materials.js'
 
 const EPS = 1e-4
 const DEG = Math.PI / 180
 
-/** Собрать сцену для трассировки из состояния приложения. */
+/**
+ * Собрать сцену для симуляции: комната и объекты с полными акустическими
+ * свойствами по октавам. Результат — простые объекты, его можно передать
+ * в Worker структурным клонированием.
+ */
 export function buildAcousticScene(state) {
   const r = state.room
   const objects = []
@@ -20,33 +24,85 @@ export function buildAcousticScene(state) {
     objects.push(prepareObject(o))
   }
   return {
+    bands: BAND_COUNT,
     room: {
       hx: r.width / 2, hz: r.depth / 2, h: r.height,
-      alphaWalls: alphaOf(r.walls),
-      alphaFloor: alphaOf(r.floor),
-      alphaCeiling: alphaOf(r.ceiling),
+      width: r.width, depth: r.depth, height: r.height,
+      surfaces: {
+        walls: surfaceOf(r.walls),
+        floor: surfaceOf(r.floor),
+        ceiling: surfaceOf(r.ceiling),
+      },
     },
     objects,
   }
 }
 
-function alphaOf(key) { return (MATERIALS[key] || MATERIALS.drywall).alpha }
+/** Поглощение, рассеяние и звукоизоляция материала по полосам. */
+export function surfaceOf(key) {
+  const m = MATERIALS[key] || MATERIALS.drywall
+  return {
+    key,
+    absorption: m.absorption.slice(),
+    scattering: m.scattering.slice(),
+    transmission: m.transmission.slice(),
+  }
+}
 
 function prepareObject(o) {
-  const alpha = alphaOf(o.material)
+  const surf = surfaceOf(o.material)
   const c = [o.pos.x, o.pos.y, o.pos.z]
   const rot = buildRotation(o.rot.x * DEG, o.rot.y * DEG, o.rot.z * DEG)
   const half = [o.size.x / 2, o.size.y / 2, o.size.z / 2]
   let shape = 'obb'
   if (o.type === 'sphere') shape = 'sphere'
   else if (o.type === 'cylinder') shape = 'cylinder'
+  const rotFlat = new Float64Array([
+    rot[0][0], rot[0][1], rot[0][2],
+    rot[1][0], rot[1][1], rot[1][2],
+    rot[2][0], rot[2][1], rot[2][2],
+  ])
+  const bound = shape === 'sphere' ? o.size.x / 2 : Math.hypot(half[0], half[1], half[2])
   return {
-    id: o.id, shape, center: c, half, rot, alpha,
+    id: o.id, shape, center: c, half, rot, rotFlat, surf,
     radius: o.size.x / 2,
     height: o.size.y,
-    // радиус описывающей сферы — для быстрой отбраковки
-    bound: Math.hypot(half[0], half[1], half[2]),
+    bound,
+    // мировой габаритный ящик — дешёвый отсев луча до точного теста
+    aabb: worldAabb(c, half, rot, shape, o.size.x / 2, o.size.y),
   }
+}
+
+function worldAabb(center, half, rot, shape, radius, height) {
+  if (shape === 'sphere') {
+    return [center[0] - radius, center[1] - radius, center[2] - radius,
+      center[0] + radius, center[1] + radius, center[2] + radius]
+  }
+  const h = shape === 'cylinder' ? [radius, height / 2, radius] : half
+  const ex = Math.abs(rot[0][0]) * h[0] + Math.abs(rot[0][1]) * h[1] + Math.abs(rot[0][2]) * h[2]
+  const ey = Math.abs(rot[1][0]) * h[0] + Math.abs(rot[1][1]) * h[1] + Math.abs(rot[1][2]) * h[2]
+  const ez = Math.abs(rot[2][0]) * h[0] + Math.abs(rot[2][1]) * h[1] + Math.abs(rot[2][2]) * h[2]
+  return [center[0] - ex, center[1] - ey, center[2] - ez, center[0] + ex, center[1] + ey, center[2] + ez]
+}
+
+/** Пересекает ли луч габаритный ящик объекта в пределах [0, tMax]. */
+function hitsAabb(a, ox, oy, oz, idx, idy, idz, tMax) {
+  let t0 = 0, t1 = tMax
+  let lo = (a[0] - ox) * idx, hi = (a[3] - ox) * idx
+  if (lo > hi) { const t = lo; lo = hi; hi = t }
+  if (lo > t0) t0 = lo
+  if (hi < t1) t1 = hi
+  if (t0 > t1) return false
+  lo = (a[1] - oy) * idy; hi = (a[4] - oy) * idy
+  if (lo > hi) { const t = lo; lo = hi; hi = t }
+  if (lo > t0) t0 = lo
+  if (hi < t1) t1 = hi
+  if (t0 > t1) return false
+  lo = (a[2] - oz) * idz; hi = (a[5] - oz) * idz
+  if (lo > hi) { const t = lo; lo = hi; hi = t }
+  if (lo > t0) t0 = lo
+  if (hi < t1) t1 = hi
+  return t0 <= t1
 }
 
 /** Матрица поворота YXZ (как в three.js) в виде трёх строк. */
@@ -103,11 +159,11 @@ export function intersectRoom(room, o, d) {
   if (axis < 0) return null
   const normal = [0, 0, 0]
   normal[axis] = sign
-  const alpha = axis === 1 ? (sign < 0 ? room.alphaCeiling : room.alphaFloor) : room.alphaWalls
+  const surf = axis === 1 ? (sign < 0 ? room.surfaces.ceiling : room.surfaces.floor) : room.surfaces.walls
   const surface = axis === 0 ? (sign < 0 ? 'east' : 'west')
     : axis === 1 ? (sign < 0 ? 'ceiling' : 'floor')
       : (sign < 0 ? 'south' : 'north')
-  return { t: best, normal, alpha, kind: 'room', surface }
+  return { t: best, normal, surf, kind: 'room', surface }
 }
 
 /** Пересечение с объектом. Возвращает ближайшее t > EPS или null. */
@@ -139,7 +195,7 @@ function intersectSphere(obj, o, d) {
   return {
     t,
     normal: [(p[0] - obj.center[0]) * inv, (p[1] - obj.center[1]) * inv, (p[2] - obj.center[2]) * inv],
-    alpha: obj.alpha, kind: 'object', id: obj.id,
+    surf: obj.surf, kind: 'object', id: obj.id,
   }
 }
 
@@ -167,7 +223,7 @@ function intersectOBB(obj, o, d) {
   if (t < EPS) return null
   const ln = [0, 0, 0]
   ln[hitAxis] = tmin > EPS ? hitSign : -hitSign
-  return { t, normal: toWorld(obj.rot, ln), alpha: obj.alpha, kind: 'object', id: obj.id }
+  return { t, normal: toWorld(obj.rot, ln), surf: obj.surf, kind: 'object', id: obj.id }
 }
 
 function intersectCylinder(obj, o, d) {
@@ -210,7 +266,7 @@ function intersectCylinder(obj, o, d) {
     }
   }
   if (!ln) return null
-  return { t: best, normal: toWorld(obj.rot, ln), alpha: obj.alpha, kind: 'object', id: obj.id }
+  return { t: best, normal: toWorld(obj.rot, ln), surf: obj.surf, kind: 'object', id: obj.id }
 }
 
 /** Ближайшее пересечение луча со сценой (комната + объекты). */
@@ -223,24 +279,221 @@ export function intersectScene(scene, o, d) {
   return best
 }
 
+/** Переиспользуемая запись о попадании — чтобы не мусорить в горячем цикле. */
+export function makeHit() {
+  return { t: 0, nx: 0, ny: 0, nz: 0, surf: null, kind: '', id: null, surface: '' }
+}
+
 /**
- * Что мешает пройти отрезку a → b: возвращает суммарное поглощение
- * встреченных объектов (0 — путь свободен, 1 — полностью перекрыт).
+ * Быстрое пересечение со сценой: скаляры вместо массивов, результат пишется
+ * в переданный объект. Используется симуляцией — там миллионы вызовов.
  */
-export function occlusion(scene, a, b) {
-  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
-  const dist = Math.hypot(dx, dy, dz)
-  if (dist < 1e-6 || !scene.objects.length) return 0
-  const d = [dx / dist, dy / dist, dz / dist]
-  let blocked = 0
-  for (const obj of scene.objects) {
-    const hit = intersectObject(obj, a, d)
-    if (hit && hit.t > EPS && hit.t < dist - EPS) {
-      // непрозрачное тело: чем больше поглощение, тем меньше проходит
-      blocked = Math.max(blocked, 0.65 + 0.35 * obj.alpha)
+export function intersectSceneFast(scene, ox, oy, oz, dx, dy, dz, hit) {
+  const room = scene.room
+  let best = Infinity
+  let axis = -1
+  let sign = 1
+
+  if (Math.abs(dx) > 1e-9) {
+    const bound = dx > 0 ? room.hx : -room.hx
+    const t = (bound - ox) / dx
+    if (t > 1e-4 && t < best) { best = t; axis = 0; sign = dx > 0 ? -1 : 1 }
+  }
+  if (Math.abs(dy) > 1e-9) {
+    const bound = dy > 0 ? room.h : 0
+    const t = (bound - oy) / dy
+    if (t > 1e-4 && t < best) { best = t; axis = 1; sign = dy > 0 ? -1 : 1 }
+  }
+  if (Math.abs(dz) > 1e-9) {
+    const bound = dz > 0 ? room.hz : -room.hz
+    const t = (bound - oz) / dz
+    if (t > 1e-4 && t < best) { best = t; axis = 2; sign = dz > 0 ? -1 : 1 }
+  }
+  if (axis < 0) return false
+
+  hit.t = best
+  hit.nx = axis === 0 ? sign : 0
+  hit.ny = axis === 1 ? sign : 0
+  hit.nz = axis === 2 ? sign : 0
+  hit.kind = 'room'
+  hit.id = null
+  hit.surf = axis === 1 ? (sign < 0 ? room.surfaces.ceiling : room.surfaces.floor) : room.surfaces.walls
+
+  const objects = scene.objects
+  if (!objects.length) return true
+
+  const idx = 1 / (dx || 1e-12)
+  const idy = 1 / (dy || 1e-12)
+  const idz = 1 / (dz || 1e-12)
+
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i]
+    if (!hitsAabb(obj.aabb, ox, oy, oz, idx, idy, idz, hit.t)) continue
+    const t = objectHitFast(obj, ox, oy, oz, dx, dy, dz, hit.t, hit)
+    if (t > 0) {
+      hit.t = t
+      hit.kind = 'object'
+      hit.id = obj.id
+      hit.surf = obj.surf
     }
   }
-  return blocked
+  return true
+}
+
+/**
+ * Точное пересечение с объектом. Возвращает t (или -1) и, если попал,
+ * пишет нормаль в hit.nx/ny/nz.
+ */
+function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
+  const cx = ox - obj.center[0], cy = oy - obj.center[1], cz = oz - obj.center[2]
+
+  if (obj.shape === 'sphere') {
+    const b = cx * dx + cy * dy + cz * dz
+    const c = cx * cx + cy * cy + cz * cz - obj.radius * obj.radius
+    const disc = b * b - c
+    if (disc < 0) return -1
+    const sq = Math.sqrt(disc)
+    let t = -b - sq
+    if (t < 1e-4) t = -b + sq
+    if (t < 1e-4 || t >= tMax) return -1
+    const inv = 1 / obj.radius
+    hit.nx = (cx + dx * t) * inv
+    hit.ny = (cy + dy * t) * inv
+    hit.nz = (cz + dz * t) * inv
+    return t
+  }
+
+  const r = obj.rotFlat
+  // локальные координаты: R^T * v
+  const lox = r[0] * cx + r[3] * cy + r[6] * cz
+  const loy = r[1] * cx + r[4] * cy + r[7] * cz
+  const loz = r[2] * cx + r[5] * cy + r[8] * cz
+  const ldx = r[0] * dx + r[3] * dy + r[6] * dz
+  const ldy = r[1] * dx + r[4] * dy + r[7] * dz
+  const ldz = r[2] * dx + r[5] * dy + r[8] * dz
+
+  if (obj.shape === 'cylinder') {
+    const rad = obj.radius
+    const hy = obj.height / 2
+    let best = -1
+    let lnx = 0, lny = 0, lnz = 0
+    const a = ldx * ldx + ldz * ldz
+    if (a > 1e-9) {
+      const b = lox * ldx + loz * ldz
+      const c = lox * lox + loz * loz - rad * rad
+      const disc = b * b - a * c
+      if (disc >= 0) {
+        const sq = Math.sqrt(disc)
+        for (let k = 0; k < 2; k++) {
+          const t = (k === 0 ? -b - sq : -b + sq) / a
+          if (t > 1e-4 && t < tMax && (best < 0 || t < best)) {
+            const y = loy + ldy * t
+            if (y >= -hy && y <= hy) {
+              best = t
+              const inv = 1 / rad
+              lnx = (lox + ldx * t) * inv; lny = 0; lnz = (loz + ldz * t) * inv
+            }
+          }
+        }
+      }
+    }
+    if (Math.abs(ldy) > 1e-9) {
+      for (let k = 0; k < 2; k++) {
+        const sgn = k === 0 ? -1 : 1
+        const t = (sgn * hy - loy) / ldy
+        if (t > 1e-4 && t < tMax && (best < 0 || t < best)) {
+          const x = lox + ldx * t
+          const z = loz + ldz * t
+          if (x * x + z * z <= rad * rad) { best = t; lnx = 0; lny = sgn; lnz = 0 }
+        }
+      }
+    }
+    if (best < 0) return -1
+    hit.nx = r[0] * lnx + r[1] * lny + r[2] * lnz
+    hit.ny = r[3] * lnx + r[4] * lny + r[5] * lnz
+    hit.nz = r[6] * lnx + r[7] * lny + r[8] * lnz
+    return best
+  }
+
+  // ориентированный ящик
+  let tmin = -Infinity, tmax = Infinity
+  let axis = 0, sign = 1
+  const lo = [lox, loy, loz]
+  const ld = [ldx, ldy, ldz]
+  for (let i = 0; i < 3; i++) {
+    const h = obj.half[i]
+    if (Math.abs(ld[i]) < 1e-9) {
+      if (lo[i] < -h || lo[i] > h) return -1
+      continue
+    }
+    const inv = 1 / ld[i]
+    let t1 = (-h - lo[i]) * inv
+    let t2 = (h - lo[i]) * inv
+    let sg = -1
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; sg = 1 }
+    if (t1 > tmin) { tmin = t1; axis = i; sign = sg }
+    if (t2 < tmax) tmax = t2
+    if (tmin > tmax) return -1
+  }
+  const t = tmin > 1e-4 ? tmin : tmax
+  if (t < 1e-4 || t >= tMax) return -1
+  const s2 = tmin > 1e-4 ? sign : -sign
+  const lnx = axis === 0 ? s2 : 0
+  const lny = axis === 1 ? s2 : 0
+  const lnz = axis === 2 ? s2 : 0
+  hit.nx = r[0] * lnx + r[1] * lny + r[2] * lnz
+  hit.ny = r[3] * lnx + r[4] * lny + r[5] * lnz
+  hit.nz = r[6] * lnx + r[7] * lny + r[8] * lnz
+  return t
+}
+
+/** Быстрая проверка прямой видимости между точками (только объекты). */
+export function occludedFast(scene, ax, ay, az, bx, by, bz, hit) {
+  const objects = scene.objects
+  if (!objects.length) return false
+  const dx = bx - ax, dy = by - ay, dz = bz - az
+  const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (dist < 1e-6) return false
+  const inv = 1 / dist
+  const ndx = dx * inv, ndy = dy * inv, ndz = dz * inv
+  const idx = 1 / (ndx || 1e-12)
+  const idy = 1 / (ndy || 1e-12)
+  const idz = 1 / (ndz || 1e-12)
+  const limit = dist - 1e-3
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i]
+    if (!hitsAabb(obj.aabb, ax, ay, az, idx, idy, idz, limit)) continue
+    const t = objectHitFast(obj, ax, ay, az, ndx, ndy, ndz, limit, hit)
+    if (t > 0) return true
+  }
+  return false
+}
+
+const sharedHit = { t: 0, nx: 0, ny: 0, nz: 0, surf: null, kind: '', id: null, surface: '' }
+
+/** Есть ли препятствие между точками. */
+export function occluded(scene, a, b) {
+  return occludedFast(scene, a[0], a[1], a[2], b[0], b[1], b[2], sharedHit)
+}
+
+/** Список объектов, пересечённых отрезком a → b (по одному разу). */
+export function blockers(scene, a, b) {
+  const out = []
+  const objects = scene.objects
+  if (!objects.length) return out
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
+  const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (dist < 1e-6) return out
+  const inv = 1 / dist
+  const ndx = dx * inv, ndy = dy * inv, ndz = dz * inv
+  const idx = 1 / (ndx || 1e-12), idy = 1 / (ndy || 1e-12), idz = 1 / (ndz || 1e-12)
+  const limit = dist - 1e-3
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i]
+    if (!hitsAabb(obj.aabb, a[0], a[1], a[2], idx, idy, idz, limit)) continue
+    if (objectHitFast(obj, a[0], a[1], a[2], ndx, ndy, ndz, limit, sharedHit) > 0) out.push(obj)
+  }
+  return out
 }
 
 /** Отражение направления: зеркальное с примесью рассеяния (Ламберт). */

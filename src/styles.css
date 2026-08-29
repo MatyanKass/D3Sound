@@ -200,3 +200,14 @@ input[type=color] {
   background: none; border: 0; color: var(--muted); font-size: 11px; border-radius: 4px;
 }
 .objrow__btn:hover { color: var(--text); background: rgba(255, 255, 255, .1); }
+
+
+/* ---------- карточки материалов ---------- */
+.note .mono {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: -0.02em;
+  color: #a8b3c7;
+}
+.note .dim { color: #6b7385; font-size: 9.5px; }
+.note b { color: var(--text); }

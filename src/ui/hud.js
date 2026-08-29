@@ -1,4 +1,4 @@
-import { airOf, sabineRT60, roomModes } from '../state.js'
+import { airOf, sabineRT60, sabineBands, roomModes } from '../state.js'
 
 /**
  * Информационная панель: геометрия «источник ↔ слушатель» и простая
@@ -16,7 +16,8 @@ export function createHUD(root) {
     <hr>
     <h2>Комната</h2>
     <div class="hud__row"><span>Объём</span><b data-k="vol">—</b></div>
-    <div class="hud__row"><span>RT60 (Сэбин)</span><b data-k="rt60">—</b></div>
+    <div class="hud__row"><span>RT60 500 Гц</span><b data-k="rt60">—</b></div>
+    <div class="hud__row"><span>RT60 по полосам</span><b data-k="rt60b">—</b></div>
     <div class="hud__row"><span>Моды</span><b data-k="modes">—</b></div>
     <hr>
     <h2>Воздух</h2>
@@ -29,7 +30,10 @@ export function createHUD(root) {
     <h2>Движок</h2>
     <div class="hud__row"><span>Состояние</span><b data-k="eng">—</b></div>
     <div class="hud__row"><span>Путей звука</span><b data-k="paths">—</b></div>
-    <div class="hud__row"><span>Лучей / мс</span><b data-k="rays">—</b></div>
+    <div class="hud__row"><span>Хвост</span><b data-k="mode">—</b></div>
+    <div class="hud__row"><span>Частиц / мс</span><b data-k="rays">—</b></div>
+    <div class="hud__row"><span>Отражений на луч</span><b data-k="bounces">—</b></div>
+    <div class="hud__row"><span>Длина ИХ</span><b data-k="ir">—</b></div>
     <div class="hud__row"><span>Перекрытие</span><b data-k="occ">—</b></div>
     <div class="hud__row"><span>Доплер</span><b data-k="dop">—</b></div>
     <div class="hud__row"><span>Латентность</span><b data-k="lat">—</b></div>
@@ -73,7 +77,10 @@ export function createHUD(root) {
     const vol = r.width * r.depth * r.height
     out.vol.textContent = vol.toFixed(1) + ' м³'
     out.rt60.textContent = sabineRT60(r).toFixed(2) + ' с'
-    if (metrics && metrics.rt60Rays) out.rt60.textContent += ' → ' + metrics.rt60.toFixed(2)
+    if (metrics && metrics.rt60) out.rt60.textContent += ' → ' + metrics.rt60.toFixed(2)
+    out.rt60b.textContent = metrics && metrics.rt60Bands
+      ? [0, 2, 4, 6].map((i) => metrics.rt60Bands[i].toFixed(1)).join(' / ')
+      : sabineBands(r).filter((_, i) => [0, 2, 4, 6].includes(i)).map((v) => v.toFixed(1)).join(' / ')
     out.c.textContent = c.toFixed(1) + ' м/с'
     out.rho.textContent = air.rho.toFixed(3) + ' кг/м³'
     out.z.textContent = air.z.toFixed(0) + ' Па·с/м'
@@ -83,8 +90,11 @@ export function createHUD(root) {
     if (metrics) {
       out.eng.textContent = metrics.state
       out.paths.textContent = metrics.paths ? String(metrics.paths) : '—'
-      out.rays.textContent = metrics.rays ? metrics.rays + ' / ' + metrics.traceMs + ' мс' : '—'
-      out.occ.textContent = metrics.occlusion ? Math.round(metrics.occlusion * 100) + ' %' : 'нет'
+      out.rays.textContent = metrics.rays ? metrics.rays + ' / ' + metrics.simMs + ' мс' : '—'
+      out.bounces.textContent = metrics.avgBounces ? String(metrics.avgBounces) : '—'
+      out.ir.textContent = metrics.irSeconds ? metrics.irSeconds.toFixed(2) + ' с' : '—'
+      out.mode.textContent = metrics.mode || '—'
+      out.occ.textContent = metrics.occlusionDb > 0.3 ? '−' + metrics.occlusionDb.toFixed(1) + ' дБ' : 'нет'
       out.dop.textContent = Math.abs(metrics.doppler) < 0.5 ? '0 ц' : metrics.doppler.toFixed(0) + ' ц'
       out.lat.textContent = metrics.latency ? metrics.latency.toFixed(1) + ' мс' : '—'
       out.lvl.textContent = metrics.level > -119 ? metrics.level.toFixed(1) + ' дБ' : '—'

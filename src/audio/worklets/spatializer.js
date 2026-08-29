@@ -1,20 +1,25 @@
 /**
  * D3Sound — бинауральный спатиализатор (AudioWorklet, собственный DSP).
  *
- * Один моно-вход → два выхода:
- *   выход 0 (стерео) — прямой звук и ранние отражения, каждое ухо считается
- *                      отдельной линией задержки с собственной АЧХ;
- *   выход 1 (моно)   — посыл в поздний ревербератор.
+ * Вход моно → два выхода:
+ *   выход 0 (стерео) — прямой звук и ранние отражения;
+ *   выход 1 (моно)   — сухая копия для свёрточного или FDN-ревербератора.
  *
- * Каждый путь звука (прямой или отражение) — это отдельный отвод из кольцевого
- * буфера с дробной задержкой (интерполяция Катмулла–Рома). Отсюда бесплатно
- * получаются ITD и доплер: задержка плавно едет — высота тона едет вместе с ней.
+ * Каждый путь звука — отвод из кольцевого буфера с дробной задержкой
+ * (интерполяция Катмулла–Рома), отдельно для левого и правого уха. Отсюда
+ * бесплатно берутся настоящая задержка распространения, ITD и доплер.
  *
- * Файл не имеет импортов: он грузится как модуль AudioWorklet.
+ * Спектр отвода задаётся тремя полосами (низ / середина / верх, разделение
+ * на 500 Гц и 4 кГц): так в звук попадают и тень головы, и поглощение
+ * материалов, и потери в воздухе — каждое со своей частотной зависимостью.
+ *
+ * Файл без импортов: грузится как модуль AudioWorklet.
  */
 
 const MAX_TAPS = 64
 const TWO_PI = Math.PI * 2
+const XOVER_LOW = 500
+const XOVER_HIGH = 4000
 
 class SpatializerProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -28,26 +33,25 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < MAX_TAPS; i++) {
       this.taps.push({
         active: false,
-        dl: 64, dr: 64, tdl: 64, tdr: 64,      // задержки в семплах
-        gl: 0, gr: 0, tgl: 0, tgr: 0,          // усиления
-        fl: 20000, fr: 20000, tfl: 20000, tfr: 20000, // срез одного полюса, Гц
-        al: 1, ar: 1,                          // коэффициенты фильтров
-        zl: 0, zr: 0,                          // состояния фильтров
+        dl: 64, dr: 64, tdl: 64, tdr: 64,
+        gl0: 0, gl1: 0, gl2: 0, tgl0: 0, tgl1: 0, tgl2: 0,
+        gr0: 0, gr1: 0, gr2: 0, tgr0: 0, tgr1: 0, tgr2: 0,
+        loL: 0, miL: 0, loR: 0, miR: 0,
       })
     }
     this.count = 0
 
-    // посыл в реверберацию
     this.send = 0
     this.tsend = 0
 
-    // «ушная раковина»: подвижный вырез АЧХ прямого пути
     this.notch = { f: 8000, db: 0, tf: 8000, tdb: 0 }
     this.biqL = newBiquadState()
     this.biqR = newBiquadState()
     this.biqCoef = { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0 }
 
-    // сглаживание (постоянные времени)
+    this.aLow = onePole(XOVER_LOW, this.fs)
+    this.aHigh = onePole(XOVER_HIGH, this.fs)
+
     this.kGain = 1 - Math.exp(-1 / (0.006 * this.fs))
     this.kDelayFast = 1 - Math.exp(-1 / (0.0015 * this.fs))
     this.kDelaySlow = 1 - Math.exp(-1 / (0.008 * this.fs))
@@ -68,27 +72,23 @@ class SpatializerProcessor extends AudioWorkletProcessor {
         const t = this.taps[i]
         t.tdl = clamp(src.dl * this.fs, 2, this.size - 8)
         t.tdr = clamp(src.dr * this.fs, 2, this.size - 8)
-        t.tgl = src.gl
-        t.tgr = src.gr
-        t.tfl = clamp(src.fl, 60, this.fs * 0.48)
-        t.tfr = clamp(src.fr, 60, this.fs * 0.48)
+        t.tgl0 = src.gl[0]; t.tgl1 = src.gl[1]; t.tgl2 = src.gl[2]
+        t.tgr0 = src.gr[0]; t.tgr1 = src.gr[1]; t.tgr2 = src.gr[2]
         if (!t.active) {
-          // новый отвод — стартуем на месте, чтобы не было щелчка
           t.dl = t.tdl; t.dr = t.tdr
-          t.gl = 0; t.gr = 0
-          t.fl = t.tfl; t.fr = t.tfr
+          t.gl0 = t.gl1 = t.gl2 = 0
+          t.gr0 = t.gr1 = t.gr2 = 0
           t.active = true
         }
-        if (i === 0 && src.notch) {
-          this.notch.tf = src.notch
-          this.notch.tdb = src.notchDb
-        } else if (i === 0) {
-          this.notch.tdb = 0
+        if (i === 0) {
+          if (src.notch) { this.notch.tf = src.notch; this.notch.tdb = src.notchDb }
+          else this.notch.tdb = 0
         }
       }
       for (let i = this.count; i < MAX_TAPS; i++) {
-        this.taps[i].tgl = 0
-        this.taps[i].tgr = 0
+        const t = this.taps[i]
+        t.tgl0 = t.tgl1 = t.tgl2 = 0
+        t.tgr0 = t.tgr1 = t.tgr2 = 0
       }
       this.tsend = msg.send || 0
       this.kDelay = msg.doppler === false ? this.kDelayFast : this.kDelaySlow
@@ -96,7 +96,11 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     }
     if (msg.type === 'reset') {
       this.buf.fill(0)
-      for (const t of this.taps) { t.zl = 0; t.zr = 0; t.gl = 0; t.gr = 0; t.active = false }
+      for (const t of this.taps) {
+        t.loL = t.miL = t.loR = t.miR = 0
+        t.gl0 = t.gl1 = t.gl2 = t.gr0 = t.gr1 = t.gr2 = 0
+        t.active = false
+      }
       return
     }
     if (msg.type === 'stop') this.running = false
@@ -118,26 +122,18 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     const taps = this.taps
     const count = Math.max(1, this.count)
 
-    // --- коэффициенты фильтров считаем раз в блок
-    for (let i = 0; i < count; i++) {
-      const t = taps[i]
-      t.fl += (t.tfl - t.fl) * this.kBlock
-      t.fr += (t.tfr - t.fr) * this.kBlock
-      t.al = onePole(t.fl, this.fs)
-      t.ar = onePole(t.fr, this.fs)
-    }
     this.notch.f += (this.notch.tf - this.notch.f) * this.kBlock
     this.notch.db += (this.notch.tdb - this.notch.db) * this.kBlock
     peakingCoefs(this.biqCoef, this.notch.f, this.notch.db, 1.6, this.fs)
 
     const kG = this.kGain
     const kD = this.kDelay
+    const aLow = this.aLow
+    const aHigh = this.aHigh
 
     for (let s = 0; s < n; s++) {
-      // моно-вход (стерео усредняем)
       let x = 0
       if (inA) x = inB ? (inA[s] + inB[s]) * 0.5 : inA[s]
-
       buf[this.w] = x
 
       let dirL = 0, dirR = 0
@@ -146,29 +142,40 @@ class SpatializerProcessor extends AudioWorkletProcessor {
       for (let i = 0; i < count; i++) {
         const t = taps[i]
 
-        t.gl += (t.tgl - t.gl) * kG
-        t.gr += (t.tgr - t.gr) * kG
-        if (t.gl < 1e-7 && t.gr < 1e-7 && t.tgl < 1e-7 && t.tgr < 1e-7) continue
+        t.gl0 += (t.tgl0 - t.gl0) * kG
+        t.gl1 += (t.tgl1 - t.gl1) * kG
+        t.gl2 += (t.tgl2 - t.gl2) * kG
+        t.gr0 += (t.tgr0 - t.gr0) * kG
+        t.gr1 += (t.tgr1 - t.gr1) * kG
+        t.gr2 += (t.tgr2 - t.gr2) * kG
+
+        const sumG = t.gl0 + t.gl1 + t.gl2 + t.gr0 + t.gr1 + t.gr2
+        const sumT = t.tgl0 + t.tgl1 + t.tgl2 + t.tgr0 + t.tgr1 + t.tgr2
+        if (sumG < 1e-7 && sumT < 1e-7) continue
 
         t.dl += (t.tdl - t.dl) * kD
         t.dr += (t.tdr - t.dr) * kD
 
+        // левое ухо: три полосы двумя однополюсниками
         const sl = readTap(buf, size, this.w, t.dl)
+        t.loL += aLow * (sl - t.loL)
+        const restL = sl - t.loL
+        t.miL += aHigh * (restL - t.miL)
+        const hiL = restL - t.miL
+        const vL = t.gl0 * t.loL + t.gl1 * t.miL + t.gl2 * hiL
+
+        // правое ухо
         const sr = readTap(buf, size, this.w, t.dr)
+        t.loR += aLow * (sr - t.loR)
+        const restR = sr - t.loR
+        t.miR += aHigh * (restR - t.miR)
+        const hiR = restR - t.miR
+        const vR = t.gr0 * t.loR + t.gr1 * t.miR + t.gr2 * hiR
 
-        t.zl += t.al * (sl - t.zl)
-        t.zr += t.ar * (sr - t.zr)
-
-        if (i === 0) {
-          dirL += t.zl * t.gl
-          dirR += t.zr * t.gr
-        } else {
-          accL += t.zl * t.gl
-          accR += t.zr * t.gr
-        }
+        if (i === 0) { dirL += vL; dirR += vR }
+        else { accL += vL; accR += vR }
       }
 
-      // вырез ушной раковины — только на прямом пути
       if (this.notch.db < -0.2) {
         dirL = biquad(this.biqL, this.biqCoef, dirL)
         dirR = biquad(this.biqR, this.biqCoef, dirR)
@@ -202,11 +209,10 @@ function readTap(buf, size, w, delay) {
   const i2 = i1 + 1 >= size ? 0 : i1 + 1
   const i3 = i2 + 1 >= size ? 0 : i2 + 1
   const y0 = buf[i0], y1 = buf[i1], y2 = buf[i2], y3 = buf[i3]
-  const c0 = y1
   const c1 = 0.5 * (y2 - y0)
   const c2 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3
   const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
-  return ((c3 * frac + c2) * frac + c1) * frac + c0
+  return ((c3 * frac + c2) * frac + c1) * frac + y1
 }
 
 function onePole(fc, fs) {

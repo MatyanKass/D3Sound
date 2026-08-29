@@ -9,10 +9,11 @@ import { buildPanel } from './ui/panel.js'
 import { refreshAll } from './ui/controls.js'
 import { createHUD } from './ui/hud.js'
 import { createEngine, selfTest } from './audio/engine.js'
-import { computeImagePaths, binauralTaps } from './audio/physics.js'
+import { computeImagePaths, binauralTaps, computeDirect } from './audio/physics.js'
 import { TRACKS, trackById } from './audio/tracks.js'
 import { buildAcousticScene } from './audio/geometry.js'
-import { traceScene } from './audio/raytracer.js'
+import { simulate } from './audio/simulation.js'
+import { BANDS } from './audio/materials.js'
 import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex, airOf } from './state.js'
 
 const canvas = document.getElementById('viewport')
@@ -242,6 +243,7 @@ const api = {
   },
   setSignal: (type) => audio.setSignal(type, state()),
   setMoveMode: (mode) => { set('movement.mode', mode); controller.setMode(mode) },
+  rebuildField: () => { audio.rebuildField(state()); toast('Пересчитываю звуковое поле…') },
   fireImpulse: () => {
     if (!state().audio.enabled) { set('audio.enabled', true); refreshAll() }
     audio.fireImpulse(state())
@@ -365,10 +367,17 @@ view.onFrame((dt, t) => {
   const metrics = audio.tick(dt, state())
   const on = state().audio.enabled
   rays.updateMirror(audio.imagePaths, state(), on && state().visual.rays && state().audio.reflections)
-  rays.updateTrace(audio.raySamples, on && state().visual.rayPaths && state().audio.rays)
+  rays.updateTrace(audio.raySamples, on && state().visual.rayPaths)
   hud.update(state(), dt, metrics)
 })
 
 // удобно для отладки из консоли
-window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, air: () => airOf(getState().room), fireImpulse: () => api.fireImpulse(), playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps,
-  trace: (n) => { const st = getState(); const sc = buildAcousticScene(st); return traceScene(sc, [st.source.x, st.source.y, st.source.z], [st.listener.x, st.listener.y, st.listener.z], 343, { rays: n, order: st.audio.rayOrder }) } }
+window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, air: () => airOf(getState().room), fireImpulse: () => api.fireImpulse(), playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps, computeDirect,
+  simulate: (n) => {
+    const st = getState()
+    const sc = buildAcousticScene(st)
+    const air = airOf(st.room)
+    return simulate(sc, [st.source.x, st.source.y, st.source.z], [st.listener.x, st.listener.y, st.listener.z],
+      air.c, BANDS.map((f) => air.alphaAt(f)), { rays: n || st.audio.rayCount, irSeconds: st.audio.irSeconds })
+  },
+  rebuildField: () => audio.rebuildField(getState()) }

@@ -1,23 +1,31 @@
 /**
- * Стенд для DSP: гоняет воркл-процессоры в чистом Node с заглушками
- * AudioWorklet-окружения. Быстро ловит расходимость, NaN и тишину.
+ * Стенд физики и DSP: гоняет воркл-процессоры и симуляцию в чистом Node.
+ * Ловит NaN и расходимость, проверяет время прихода звука, модель воздуха,
+ * поглощение помещения, работу преград и время реверберации.
  *
  * Запуск: node scripts/dsp-test.mjs
  */
 import { readFileSync } from 'node:fs'
-import { DEFAULT_STATE, sabineRT60, airOf } from '../src/state.js'
-import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
-import { binauralTaps } from '../src/audio/physics.js'
-import { buildAcousticScene } from '../src/audio/geometry.js'
-import { traceScene, directPath } from '../src/audio/raytracer.js'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+
+import { DEFAULT_STATE, sabineRT60, airOf, applyRoomPreset, getState } from '../src/state.js'
+import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
+import { BANDS } from '../src/audio/materials.js'
+import { buildAcousticScene } from '../src/audio/geometry.js'
+import { simulate } from '../src/audio/simulation.js'
+import { buildIR, measureRT60 } from '../src/audio/ir.js'
+import { computeDirect, computeImagePaths, binauralTaps } from '../src/audio/physics.js'
+import { directOcclusion, maekawa } from '../src/audio/occlusion.js'
 
 const DIR = path.dirname(fileURLToPath(import.meta.url))
 const FS = 48000
 const BLOCK = 128
 
-/** Загружает файл воркла в песочнице и возвращает класс процессора. */
+/* ------------------------------------------------------------------ */
+/*  загрузка воркл-процессоров                                         */
+/* ------------------------------------------------------------------ */
+
 function loadProcessor(file) {
   const src = readFileSync(path.join(DIR, '..', 'src', 'audio', 'worklets', file), 'utf8')
   let Registered = null
@@ -28,7 +36,7 @@ function loadProcessor(file) {
     AudioWorkletProcessor: class {
       constructor() { this.port = { onmessage: null, postMessage: () => {} } }
     },
-    Math, Float32Array, console,
+    Math, Float32Array, Float64Array, console,
   }
   const fn = new Function(...Object.keys(scope), src + '\n;return null')
   fn(...Object.values(scope))
@@ -42,13 +50,7 @@ function makeIO(inCh, outSpec) {
   return { inputs, outputs }
 }
 
-function peakOf(a) {
-  let m = 0
-  for (let i = 0; i < a.length; i++) { const v = Math.abs(a[i]); if (v > m) m = v }
-  return m
-}
-
-function analyze(name, frames) {
+function stats(frames) {
   let peak = 0, nan = 0, inf = 0, energy = 0, count = 0
   for (const f of frames) {
     for (const v of f) {
@@ -57,48 +59,36 @@ function analyze(name, frames) {
       else { peak = Math.max(peak, Math.abs(v)); energy += v * v; count++ }
     }
   }
-  return { name, peak: +peak.toFixed(4), rms: +Math.sqrt(energy / Math.max(1, count)).toFixed(5), nan, inf }
+  return { peak: +peak.toFixed(4), rms: +Math.sqrt(energy / Math.max(1, count)).toFixed(5), nan, inf }
 }
 
 /* ------------------------------------------------------------------ */
+/*  сцены                                                              */
+/* ------------------------------------------------------------------ */
 
-function testReverb(seconds = 8) {
-  const Proc = loadProcessor('reverb.js')
-  const p = new Proc()
-  const io = makeIO(1, [2])
-  p.port.onmessage({
-    data: {
-      type: 'params',
-      delays: [520, 630, 764, 899, 1055, 1190, 1356, 1522],
-      rt60: 1.31,
-      damp: 0.51,
-      predelay: 260,
-      wet: 1,
-    },
-  })
-
-  const blocks = Math.floor((seconds * FS) / BLOCK)
-  const peaks = []
-  let firstBad = -1
-  for (let b = 0; b < blocks; b++) {
-    const inp = io.inputs[0][0]
-    for (let i = 0; i < BLOCK; i++) inp[i] = b < FS / BLOCK ? (Math.random() * 2 - 1) * 0.05 : 0
-    p.process(io.inputs, io.outputs, {})
-    let peak = 0
-    let bad = false
-    for (const ch of io.outputs[0]) {
-      for (const v of ch) {
-        if (!Number.isFinite(v)) bad = true
-        else peak = Math.max(peak, Math.abs(v))
-      }
-    }
-    if (bad && firstBad < 0) firstBad = b
-    if (b % Math.floor(blocks / 8) === 0) peaks.push(+peak.toFixed(4))
-  }
-  return { test: 'reverb', peaksOverTime: peaks, firstBadBlock: firstBad, badAtSec: firstBad < 0 ? null : +(firstBad * BLOCK / FS).toFixed(2) }
+function sceneState(preset, withFurniture = true) {
+  applyRoomPreset(preset, { withFurniture })
+  return JSON.parse(JSON.stringify(getState()))
 }
 
-function testSpatializer(seconds = 3) {
+function runSim(state, rays = 1024, seconds = 3) {
+  const scene = buildAcousticScene(state)
+  const air = airOf(state.room)
+  const airDb = BANDS.map((f) => air.alphaAt(f))
+  const S = [state.source.x, state.source.y, state.source.z]
+  const L = [state.listener.x, state.listener.y, state.listener.z]
+  return {
+    scene, air,
+    sim: simulate(scene, S, L, air.c, airDb, { rays, irSeconds: seconds, seed: 7, sampleRays: 0 }),
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  тесты                                                              */
+/* ------------------------------------------------------------------ */
+
+/** Спатиализатор: три полосы на ухо, отсутствие NaN. */
+function testSpatializer() {
   const Proc = loadProcessor('spatializer.js')
   const p = new Proc()
   const io = makeIO(1, [2, 1])
@@ -106,115 +96,44 @@ function testSpatializer(seconds = 3) {
     data: {
       type: 'taps',
       taps: [
-        { dl: 0.0161, dr: 0.0159, gl: 0.137, gr: 0.163, fl: 2900, fr: 5200, notch: 7466, notchDb: -13 },
-        { dl: 0.0326, dr: 0.0324, gl: 0.075, gr: 0.081, fl: 2950, fr: 5000, notch: 0, notchDb: 0 },
+        { dl: 0.0161, dr: 0.0159, gl: [0.14, 0.10, 0.04], gr: [0.16, 0.15, 0.13], notch: 7466, notchDb: -13 },
+        { dl: 0.0326, dr: 0.0324, gl: [0.07, 0.05, 0.02], gr: [0.08, 0.06, 0.03], notch: 0, notchDb: 0 },
       ],
       send: 0.3,
       doppler: true,
     },
   })
-
-  const blocks = Math.floor((seconds * FS) / BLOCK)
-  const outL = [], outR = [], send = []
+  const blocks = Math.floor((2 * FS) / BLOCK)
+  const outL = [], outR = []
   for (let b = 0; b < blocks; b++) {
     const inp = io.inputs[0][0]
     for (let i = 0; i < BLOCK; i++) inp[i] = Math.random() * 2 - 1
     p.process(io.inputs, io.outputs, {})
     outL.push(Float32Array.from(io.outputs[0][0]))
     outR.push(Float32Array.from(io.outputs[0][1]))
-    send.push(Float32Array.from(io.outputs[1][0]))
   }
-  return {
-    test: 'spatializer',
-    L: analyze('L', outL.slice(-100)),
-    R: analyze('R', outR.slice(-100)),
-    send: analyze('send', send.slice(-100)),
-  }
+  const L = stats(outL.slice(-100))
+  const R = stats(outR.slice(-100))
+  return { test: 'spatializer', L, R, ok: L.nan === 0 && R.nan === 0 && R.rms > L.rms && L.rms > 0 }
 }
 
-/** Импульсная характеристика ревербератора → оценка RT60 по Шрёдеру. */
-function testDecay(rt60Target = 1.3, damping = 0.5, seconds = 5) {
+/** FDN не должен расходиться. */
+function testReverbStability(seconds = 8) {
   const Proc = loadProcessor('reverb.js')
   const p = new Proc()
   const io = makeIO(1, [2])
   p.port.onmessage({
-    data: {
-      type: 'params',
-      delays: [520, 630, 764, 899, 1055, 1190, 1356, 1522],
-      rt60: rt60Target,
-      damp: 0.06 + 0.9 * (1 - damping),
-      predelay: 260,
-      wet: 1,
-    },
+    data: { type: 'params', delays: [520, 630, 764, 899, 1055, 1190, 1356, 1522], rt60: 1.31, damp: 0.51, predelay: 260, wet: 1 },
   })
-
   const blocks = Math.floor((seconds * FS) / BLOCK)
-  const ir = new Float32Array(blocks * BLOCK)
+  let firstBad = -1
   for (let b = 0; b < blocks; b++) {
     const inp = io.inputs[0][0]
-    inp.fill(0)
-    if (b === 0) inp[0] = 1
+    for (let i = 0; i < BLOCK; i++) inp[i] = b < FS / BLOCK ? (Math.random() * 2 - 1) * 0.05 : 0
     p.process(io.inputs, io.outputs, {})
-    ir.set(io.outputs[0][0], b * BLOCK)
+    for (const ch of io.outputs[0]) for (const v of ch) if (!Number.isFinite(v) && firstBad < 0) firstBad = b
   }
-
-  // обратное интегрирование Шрёдера
-  let sum = 0
-  const edc = new Float32Array(ir.length)
-  for (let i = ir.length - 1; i >= 0; i--) { sum += ir[i] * ir[i]; edc[i] = sum }
-  const ref = edc[0] || 1e-30
-  const dbAt = (i) => 10 * Math.log10(Math.max(1e-30, edc[i] / ref))
-  const findDb = (target) => {
-    for (let i = 0; i < edc.length; i++) if (dbAt(i) <= target) return i / FS
-    return null
-  }
-  const t5 = findDb(-5)
-  const t25 = findDb(-25)
-  const rt60 = t5 !== null && t25 !== null ? (t25 - t5) * 3 : null
-  return { test: 'decay', rt60Target, damping, rt60Estimate: rt60 ? +rt60.toFixed(2) : null, peak: +peakOf(ir).toFixed(4) }
-}
-
-/** Трассировка: energy > 0, конечные значения, разумный RT60, влияние объектов. */
-function testRaytracer(rays = 256) {
-  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
-  state.source = { ...state.source, x: 2, y: 1.4, z: -2.5 }
-  state.listener = { ...state.listener, x: 0, y: 1.6, z: 2.5 }
-  const c = 343.2
-  const S = [state.source.x, state.source.y, state.source.z]
-  const L = [state.listener.x, state.listener.y, state.listener.z]
-
-  const empty = buildAcousticScene(state)
-  const openTrace = traceScene(empty, S, L, c, { rays, seed: 7 })
-  const openDirect = directPath(empty, S, L, c, 0.3)
-
-  // большая стена между источником и слушателем
-  state.objects = [{
-    id: 'wall', type: 'box', name: 'wall', visible: true,
-    pos: { x: 1, y: 1.5, z: 0 }, rot: { x: 0, y: 0, z: 0 },
-    size: { x: 4, y: 3, z: 0.3 }, color: '#888', material: 'concrete', opacity: 1,
-  }]
-  const blocked = buildAcousticScene(state)
-  const blockedTrace = traceScene(blocked, S, L, c, { rays, seed: 7 })
-  const blockedDirect = directPath(blocked, S, L, c, 0.3)
-
-  const bad = openTrace.taps.some((t) => !Number.isFinite(t.gain) || !Number.isFinite(t.delay) || t.gain < 0)
-  const energy = (t) => t.taps.reduce((a, x) => a + x.gain * x.gain, 0)
-
-  return {
-    test: 'raytracer',
-    rays,
-    ms: openTrace.stats.ms,
-    taps: openTrace.taps.length,
-    deposits: openTrace.stats.deposits,
-    rt60Rays: openTrace.late.rt60 ? +openTrace.late.rt60.toFixed(2) : null,
-    rt60Sabine: +sabineRT60(state.room).toFixed(2),
-    directOpen: +openDirect.gain.toFixed(4),
-    directBlocked: +blockedDirect.gain.toFixed(4),
-    occlusion: +blockedDirect.occlusion.toFixed(2),
-    energyOpen: +energy(openTrace).toFixed(5),
-    energyBlocked: +energy(blockedTrace).toFixed(5),
-    badTaps: bad,
-  }
+  return { test: 'fdn', firstBadBlock: firstBad, ok: firstBad < 0 }
 }
 
 /** Модель воздуха против табличных значений ISO 9613-1. */
@@ -230,38 +149,39 @@ function testAir() {
   const wet20 = at(20, 50, 101.325)
   const cold = at(0, 50, 101.325)
   const mountain = at(2, 40, +pressureFromAltitude(3000).toFixed(2))
-  // ожидания: c(20°C, сухо) = 343.2 м/с, ρ = 1.204, α растёт с частотой
   const ok =
     Math.abs(dry20.c - 343.2) < 0.5 &&
     Math.abs(dry20.rho - 1.204) < 0.005 &&
-    wet20.c > dry20.c &&
-    cold.c < dry20.c &&
+    wet20.c > dry20.c && cold.c < dry20.c &&
     mountain.rho < dry20.rho * 0.8 &&
     wet20.a1k < wet20.a4k && wet20.a4k < wet20.a8k &&
     Math.abs(wet20.a1k - 5.0) < 1.5 && Math.abs(wet20.a4k - 29) < 6
   return { test: 'air', dry20, wet20, cold, mountain, ok }
 }
 
-/**
- * Реальное дохождение: импульс на входе должен выйти ровно через dist/c.
- * Прогоняем спатиализатор с настоящими отводами из физики.
- */
+/** Реальное время прихода звука через настоящий спатиализатор. */
 function testPropagation(distance = 36, temp = 20) {
   const Proc = loadProcessor('spatializer.js')
   const p = new Proc()
   const io = makeIO(1, [2, 1])
 
   const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.objects = []
   state.room = { ...state.room, width: 40, depth: 60, height: 14, temperature: temp }
   state.source = { ...state.source, x: 0, y: 1.6, z: -distance / 2 }
   state.listener = { ...state.listener, x: 0, y: 1.6, z: distance / 2, yaw: 0 }
   const air = airOf(state.room)
-  const c = air.c
-  const dist = distance
-  const path = { order: 0, delay: dist / c, dist, gain: 1 / dist, dir: [0, 0, -1], alpha: 0 }
-  const taps = binauralTaps([path], state, air)
+  const scene = buildAcousticScene(state)
+  const direct = computeDirect(state, scene, air)
+  const taps = binauralTaps([direct], state, air)
 
-  p.port.onmessage({ data: { type: 'taps', taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, fl: t.fl, fr: t.fr, notch: 0, notchDb: 0 })), send: 0, doppler: true } })
+  p.port.onmessage({
+    data: {
+      type: 'taps',
+      taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, notch: 0, notchDb: 0 })),
+      send: 0, doppler: true,
+    },
+  })
 
   const blocks = Math.ceil((0.4 * FS) / BLOCK)
   const out = new Float32Array(blocks * BLOCK)
@@ -273,34 +193,147 @@ function testPropagation(distance = 36, temp = 20) {
     out.set(io.outputs[0][0], b * BLOCK)
   }
   let onset = -1
-  const thr = Math.max(1e-6, (1 / dist) * 0.02)
+  const thr = (1 / distance) * 0.01
   for (let i = 0; i < out.length; i++) if (Math.abs(out[i]) > thr) { onset = i; break }
 
-  const expectedMs = (dist / c + state.listener.headSize / c) * 1000
+  const expectedMs = (direct.delay + state.listener.headSize / air.c) * 1000
   const measuredMs = onset < 0 ? null : (onset / FS) * 1000
   return {
-    test: 'propagation',
-    distance, temp,
-    c: +c.toFixed(1),
+    test: 'propagation', distance, temp,
+    c: +air.c.toFixed(1),
     expectedMs: +expectedMs.toFixed(2),
     measuredMs: measuredMs === null ? null : +measuredMs.toFixed(2),
-    errorMs: measuredMs === null ? null : +(measuredMs - expectedMs).toFixed(2),
     ok: measuredMs !== null && Math.abs(measuredMs - expectedMs) < 1.0,
   }
 }
 
+/** Симуляция помещения: RT60 по полосам против формулы Сэбина. */
+function testRoomAcoustics(preset, furnished = true, rays = 1024) {
+  const state = sceneState(preset, furnished)
+  const { sim } = runSim(state, rays, 3)
+  const bands = [0, 2, 4, 6]
+  const simRt = bands.map((i) => +sim.rt60[i].toFixed(2))
+  const sabine = bands.map((i) => +sabineRT60(state.room, i, state.objects).toFixed(2))
+  const ratio = simRt[1] / Math.max(0.01, sabine[1])
+  return {
+    test: 'room', preset, furnished,
+    objects: state.objects.length,
+    simRt60: simRt, sabineRt60: sabine,
+    ratio: +ratio.toFixed(2),
+    avgBounces: sim.stats.avgBounces,
+    ms: sim.stats.ms,
+    deposits: sim.stats.deposits,
+    ok: ratio > 0.4 && ratio < 2.5 && sim.stats.avgBounces > 15,
+  }
+}
+
+/** Мебель должна укорачивать хвост. */
+function testFurnitureEffect() {
+  const empty = testRoomAcoustics('gaming', false, 512)
+  const full = testRoomAcoustics('gaming', true, 512)
+  return {
+    test: 'furniture',
+    emptyRt60: empty.simRt60, furnishedRt60: full.simRt60,
+    objects: full.objects,
+    ok: full.simRt60[1] < empty.simRt60[1] * 0.9,
+  }
+}
+
+/** Преграда: сквозь стену звук почти не идёт, низ обходит её лучше верха. */
+function testOcclusion() {
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.room = { ...state.room, width: 10, depth: 10, height: 4 }
+  state.objects = [{
+    id: 'wall', type: 'box', name: 'Стена', visible: true,
+    pos: { x: 0, y: 2, z: 0 }, rot: { x: 0, y: 0, z: 0 },
+    size: { x: 8, y: 4, z: 0.2 }, color: '#888', material: 'concrete', opacity: 1,
+  }]
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const blocked = directOcclusion(scene, [0, 1.6, -3], [0, 1.6, 3], air.c)
+  const dbAt = (i) => +(-20 * Math.log10(Math.max(1e-9, blocked.gain[i]))).toFixed(1)
+
+  state.objects[0].size = { x: 0.6, y: 0.6, z: 0.6 }
+  const smallScene = buildAcousticScene(state)
+  const small = directOcclusion(smallScene, [0, 1.6, -3], [0, 1.6, 3], air.c)
+  const smallDb = +(-20 * Math.log10(Math.max(1e-9, small.gain[3]))).toFixed(1)
+
+  const wallDb = { b125: dbAt(0), b500: dbAt(2), b2k: dbAt(4), b8k: dbAt(6) }
+  return {
+    test: 'occlusion',
+    wallDb, smallObjectDb1k: smallDb,
+    detours: blocked.detours,
+    maekawa1m1k: +maekawa(1, 1000, 343).toFixed(1),
+    ok: wallDb.b125 > 3 && wallDb.b8k > wallDb.b125 && wallDb.b8k > 15 && smallDb < wallDb.b2k,
+  }
+}
+
+/** Импульсная характеристика: длина, отсутствие NaN, RT60 близко к симуляции. */
+function testIR(preset = 'gaming') {
+  const state = sceneState(preset, true)
+  const { sim } = runSim(state, 1024, 3)
+  const ir = buildIR(sim, {
+    sampleRate: FS, headSize: state.listener.headSize, c: airOf(state.room).c,
+    scale: 2 / 0.5, yaw: state.listener.yaw, pitch: 0, maxSeconds: 3, seed: 3,
+  })
+  let nan = 0
+  for (let i = 0; i < ir.left.length; i++) if (!Number.isFinite(ir.left[i]) || !Number.isFinite(ir.right[i])) nan++
+  const measured = measureRT60(ir.left, FS)
+  const expected = sim.rt60[2]
+  return {
+    test: 'ir', preset,
+    seconds: +ir.seconds.toFixed(2),
+    peak: +ir.peak.toFixed(4),
+    nan,
+    rt60Sim: +expected.toFixed(2),
+    rt60Ir: measured ? +measured.toFixed(2) : null,
+    ok: nan === 0 && ir.peak > 1e-5 && measured !== null && Math.abs(measured - expected) / expected < 0.5,
+  }
+}
+
+/** Ранние отражения: порядок 2 даёт больше путей, все значения конечны. */
+function testEarlyReflections() {
+  const state = sceneState('gaming', true)
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const direct = computeDirect(state, scene, air)
+  const p1 = computeImagePaths(state, scene, air, 1)
+  const p2 = computeImagePaths(state, scene, air, 2)
+  const taps = binauralTaps([direct, ...p2], state, air)
+  const finite = taps.every((t) =>
+    Number.isFinite(t.dl) && Number.isFinite(t.dr) &&
+    t.gl.every(Number.isFinite) && t.gr.every(Number.isFinite))
+  return {
+    test: 'early',
+    order1: p1.length, order2: p2.length, taps: taps.length,
+    directBands: Array.from(direct.bands).map((v) => +v.toFixed(3)),
+    ok: finite && p2.length > p1.length && taps.length > 5,
+  }
+}
+
+/* ------------------------------------------------------------------ */
+
 const results = [
   testAir(),
-  testPropagation(36, 20), testPropagation(36, -20), testPropagation(4, 20),
-  testSpatializer(), testReverb(),
-  testDecay(1.3, 0.5), testDecay(0.4, 0.2), testDecay(3.0, 0.8),
-  testRaytracer(128), testRaytracer(256), testRaytracer(512),
+  testSpatializer(),
+  testReverbStability(),
+  testPropagation(36, 20),
+  testPropagation(36, -20),
+  testPropagation(4, 20),
+  testEarlyReflections(),
+  testOcclusion(),
+  testRoomAcoustics('gaming', true),
+  testRoomAcoustics('bathroom', true),
+  testRoomAcoustics('cathedral', true),
+  testFurnitureEffect(),
+  testIR('gaming'),
+  testIR('bathroom'),
 ]
+
 console.log(JSON.stringify(results, null, 2))
-const failed = JSON.stringify(results).includes('"nan":') && results.some((r) => JSON.stringify(r).match(/"nan":[1-9]/))
-const diverged = results.some((r) => r.firstBadBlock >= 0) || results.some((r) => r.badTaps) || results.some((r) => r.ok === false)
-if (failed || diverged) {
-  console.error('DSP TEST: провал')
+const failed = results.filter((r) => r.ok === false)
+if (failed.length) {
+  console.error('ПРОВАЛ: ' + failed.map((r) => r.test + (r.preset ? ':' + r.preset : '')).join(', '))
   process.exit(1)
 }
-console.log('DSP TEST: ок')
+console.log('ФИЗИКА И DSP: ок (' + results.length + ' проверок)')
