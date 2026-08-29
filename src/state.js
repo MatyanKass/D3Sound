@@ -64,6 +64,7 @@ export const DEFAULT_STATE = {
   },
   visual: {
     grid: true,
+    rays: true,
     axes: false,
     walls: true,
     link: true,
@@ -84,12 +85,20 @@ export const DEFAULT_STATE = {
   audio: {
     enabled: false,
     master: 0.7,
-    model: 'inverse',
-    rolloff: 1.0,
-    refDistance: 1.0,
-    maxDistance: 60,
-    reverb: true,
-    hrtf: true,
+    signal: 'pink',      // pink | clicks | sweep | sine | file
+    freq: 440,
+    itd: true,           // межушная задержка (модель Вудворта)
+    shadow: true,        // затенение головой (ILD + фильтр)
+    pinna: true,         // ушная раковина: высота и перед/зад
+    air: true,           // воздушное поглощение с расстоянием
+    doppler: true,       // сдвиг высоты при движении
+    reflections: true,   // ранние отражения (зеркальные источники)
+    order: 1,            // порядок отражений: 1 или 2
+    reflectionGain: 0.9,
+    reverb: true,        // поздняя реверберация (FDN)
+    reverbMix: 1.0,
+    damping: 0.5,        // демпфирование ВЧ в хвосте
+    minDistance: 0.3,    // ближе этого расстояния громкость не растёт
   },
 }
 

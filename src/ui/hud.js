@@ -20,6 +20,13 @@ export function createHUD(root) {
     <div class="hud__row"><span>Скорость звука</span><b data-k="c">—</b></div>
     <div class="hud__row"><span>Моды</span><b data-k="modes">—</b></div>
     <hr>
+    <h2>Движок</h2>
+    <div class="hud__row"><span>Состояние</span><b data-k="eng">—</b></div>
+    <div class="hud__row"><span>Путей звука</span><b data-k="paths">—</b></div>
+    <div class="hud__row"><span>Доплер</span><b data-k="dop">—</b></div>
+    <div class="hud__row"><span>Латентность</span><b data-k="lat">—</b></div>
+    <div class="hud__row"><span>Уровень</span><b data-k="lvl">—</b></div>
+    <hr>
     <div class="hud__row"><span>FPS</span><b data-k="fps">—</b></div>
   `
   const out = {}
@@ -27,7 +34,7 @@ export function createHUD(root) {
 
   let frames = 0, acc = 0, fps = 0
 
-  function update(state, dt) {
+  function update(state, dt, metrics) {
     frames++; acc += dt
     if (acc >= 0.5) { fps = Math.round(frames / acc); frames = 0; acc = 0 }
 
@@ -59,6 +66,13 @@ export function createHUD(root) {
     out.rt60.textContent = sabineRT60(r).toFixed(2) + ' с'
     out.c.textContent = c.toFixed(1) + ' м/с'
     out.modes.textContent = roomModes(r, 3).map((m) => m.f.toFixed(0)).join(' / ') + ' Гц'
+    if (metrics) {
+      out.eng.textContent = metrics.state
+      out.paths.textContent = metrics.paths ? String(metrics.paths) : '—'
+      out.dop.textContent = Math.abs(metrics.doppler) < 0.5 ? '0 ц' : metrics.doppler.toFixed(0) + ' ц'
+      out.lat.textContent = metrics.latency ? metrics.latency.toFixed(1) + ' мс' : '—'
+      out.lvl.textContent = metrics.level > -119 ? metrics.level.toFixed(1) + ' дБ' : '—'
+    }
     out.fps.textContent = String(fps)
   }
 

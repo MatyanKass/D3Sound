@@ -3,10 +3,12 @@ import { createViewport } from './scene/viewport.js'
 import { Room } from './scene/room.js'
 import { Objects } from './scene/objects.js'
 import { SourceActor, ListenerActor, LinkLine, SelectionRing } from './scene/actors.js'
+import { Rays } from './scene/rays.js'
 import { buildPanel } from './ui/panel.js'
 import { refreshAll } from './ui/controls.js'
 import { createHUD } from './ui/hud.js'
-import { createAudioEngine } from './audio/engine.js'
+import { createEngine, selfTest } from './audio/engine.js'
+import { computePaths, binauralTaps } from './audio/physics.js'
 import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex } from './state.js'
 
 const canvas = document.getElementById('viewport')
@@ -19,8 +21,9 @@ const source = new SourceActor(view.scene)
 const listener = new ListenerActor(view.scene)
 const link = new LinkLine(view.scene)
 const ring = new SelectionRing(view.scene)
+const rays = new Rays(view.scene)
 const hud = createHUD(document.getElementById('hud'))
-const audio = createAudioEngine()
+const audio = createEngine()
 
 /* ------------------------------------------------------------------ */
 /*  применение состояния к сцене                                       */
@@ -222,6 +225,27 @@ const api = {
     const pitch = dist > 1e-6 ? Math.asin((s.y - l.y) / dist) * 180 / Math.PI : 0
     patch({ 'listener.yaw': Math.round(-yaw), 'listener.pitch': Math.round(pitch) })
   },
+  setSignal: (type) => audio.setSignal(type, state()),
+  pickFile: () => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'audio/*'
+    input.onchange = async () => {
+      const file = input.files && input.files[0]
+      if (!file) return
+      try {
+        const info = await audio.loadFile(file, state())
+        set('audio.signal', 'file')
+        set('audio.enabled', true)
+        refreshAll()
+        toast('Загружен файл: ' + info.name)
+      } catch (e) {
+        toast('Не удалось прочитать файл')
+        console.error(e)
+      }
+    }
+    input.click()
+  },
   toast,
 }
 
@@ -284,9 +308,10 @@ view.onFrame((dt, t) => {
   source.animate(dt, t, state())
   listener.animate(dt, t)
   ring.animate(dt, t, view.camera)
-  hud.update(state(), dt)
-  audio.tick(dt, state())
+  const metrics = audio.tick(dt, state())
+  rays.update(audio.paths, state(), state().visual.rays && state().audio.enabled && state().audio.reflections)
+  hud.update(state(), dt, metrics)
 })
 
 // удобно для отладки из консоли
-window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio }
+window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, selfTest, computePaths, binauralTaps }

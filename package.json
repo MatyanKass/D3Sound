@@ -12,7 +12,9 @@
     "preview": "vite preview",
     "start": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win portable --publish never",
-    "dist:setup": "npm run build && electron-builder --win nsis --publish never"
+    "dist:setup": "npm run build && electron-builder --win nsis --publish never",
+    "test": "node scripts/dsp-test.mjs",
+    "smoke": "npm run build && electron scripts/smoke.cjs"
   },
   "devDependencies": {
     "electron": "^40.0.0",
@@ -39,7 +41,9 @@
       "target": [
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

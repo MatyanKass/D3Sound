@@ -1,0 +1,180 @@
+/**
+ * Стенд для DSP: гоняет воркл-процессоры в чистом Node с заглушками
+ * AudioWorklet-окружения. Быстро ловит расходимость, NaN и тишину.
+ *
+ * Запуск: node scripts/dsp-test.mjs
+ */
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+
+const DIR = path.dirname(fileURLToPath(import.meta.url))
+const FS = 48000
+const BLOCK = 128
+
+/** Загружает файл воркла в песочнице и возвращает класс процессора. */
+function loadProcessor(file) {
+  const src = readFileSync(path.join(DIR, '..', 'src', 'audio', 'worklets', file), 'utf8')
+  let Registered = null
+  const scope = {
+    sampleRate: FS,
+    currentTime: 0,
+    registerProcessor: (_name, cls) => { Registered = cls },
+    AudioWorkletProcessor: class {
+      constructor() { this.port = { onmessage: null, postMessage: () => {} } }
+    },
+    Math, Float32Array, console,
+  }
+  const fn = new Function(...Object.keys(scope), src + '\n;return null')
+  fn(...Object.values(scope))
+  if (!Registered) throw new Error('registerProcessor не вызван в ' + file)
+  return Registered
+}
+
+function makeIO(inCh, outSpec) {
+  const inputs = [[...Array(inCh)].map(() => new Float32Array(BLOCK))]
+  const outputs = outSpec.map((ch) => [...Array(ch)].map(() => new Float32Array(BLOCK)))
+  return { inputs, outputs }
+}
+
+function peakOf(a) {
+  let m = 0
+  for (let i = 0; i < a.length; i++) { const v = Math.abs(a[i]); if (v > m) m = v }
+  return m
+}
+
+function analyze(name, frames) {
+  let peak = 0, nan = 0, inf = 0, energy = 0, count = 0
+  for (const f of frames) {
+    for (const v of f) {
+      if (Number.isNaN(v)) nan++
+      else if (!Number.isFinite(v)) inf++
+      else { peak = Math.max(peak, Math.abs(v)); energy += v * v; count++ }
+    }
+  }
+  return { name, peak: +peak.toFixed(4), rms: +Math.sqrt(energy / Math.max(1, count)).toFixed(5), nan, inf }
+}
+
+/* ------------------------------------------------------------------ */
+
+function testReverb(seconds = 8) {
+  const Proc = loadProcessor('reverb.js')
+  const p = new Proc()
+  const io = makeIO(1, [2])
+  p.port.onmessage({
+    data: {
+      type: 'params',
+      delays: [520, 630, 764, 899, 1055, 1190, 1356, 1522],
+      rt60: 1.31,
+      damp: 0.51,
+      predelay: 260,
+      wet: 1,
+    },
+  })
+
+  const blocks = Math.floor((seconds * FS) / BLOCK)
+  const peaks = []
+  let firstBad = -1
+  for (let b = 0; b < blocks; b++) {
+    const inp = io.inputs[0][0]
+    for (let i = 0; i < BLOCK; i++) inp[i] = b < FS / BLOCK ? (Math.random() * 2 - 1) * 0.05 : 0
+    p.process(io.inputs, io.outputs, {})
+    let peak = 0
+    let bad = false
+    for (const ch of io.outputs[0]) {
+      for (const v of ch) {
+        if (!Number.isFinite(v)) bad = true
+        else peak = Math.max(peak, Math.abs(v))
+      }
+    }
+    if (bad && firstBad < 0) firstBad = b
+    if (b % Math.floor(blocks / 8) === 0) peaks.push(+peak.toFixed(4))
+  }
+  return { test: 'reverb', peaksOverTime: peaks, firstBadBlock: firstBad, badAtSec: firstBad < 0 ? null : +(firstBad * BLOCK / FS).toFixed(2) }
+}
+
+function testSpatializer(seconds = 3) {
+  const Proc = loadProcessor('spatializer.js')
+  const p = new Proc()
+  const io = makeIO(1, [2, 1])
+  p.port.onmessage({
+    data: {
+      type: 'taps',
+      taps: [
+        { dl: 0.0161, dr: 0.0159, gl: 0.137, gr: 0.163, fl: 2900, fr: 5200, notch: 7466, notchDb: -13 },
+        { dl: 0.0326, dr: 0.0324, gl: 0.075, gr: 0.081, fl: 2950, fr: 5000, notch: 0, notchDb: 0 },
+      ],
+      send: 0.3,
+      doppler: true,
+    },
+  })
+
+  const blocks = Math.floor((seconds * FS) / BLOCK)
+  const outL = [], outR = [], send = []
+  for (let b = 0; b < blocks; b++) {
+    const inp = io.inputs[0][0]
+    for (let i = 0; i < BLOCK; i++) inp[i] = Math.random() * 2 - 1
+    p.process(io.inputs, io.outputs, {})
+    outL.push(Float32Array.from(io.outputs[0][0]))
+    outR.push(Float32Array.from(io.outputs[0][1]))
+    send.push(Float32Array.from(io.outputs[1][0]))
+  }
+  return {
+    test: 'spatializer',
+    L: analyze('L', outL.slice(-100)),
+    R: analyze('R', outR.slice(-100)),
+    send: analyze('send', send.slice(-100)),
+  }
+}
+
+/** Импульсная характеристика ревербератора → оценка RT60 по Шрёдеру. */
+function testDecay(rt60Target = 1.3, damping = 0.5, seconds = 5) {
+  const Proc = loadProcessor('reverb.js')
+  const p = new Proc()
+  const io = makeIO(1, [2])
+  p.port.onmessage({
+    data: {
+      type: 'params',
+      delays: [520, 630, 764, 899, 1055, 1190, 1356, 1522],
+      rt60: rt60Target,
+      damp: 0.06 + 0.9 * (1 - damping),
+      predelay: 260,
+      wet: 1,
+    },
+  })
+
+  const blocks = Math.floor((seconds * FS) / BLOCK)
+  const ir = new Float32Array(blocks * BLOCK)
+  for (let b = 0; b < blocks; b++) {
+    const inp = io.inputs[0][0]
+    inp.fill(0)
+    if (b === 0) inp[0] = 1
+    p.process(io.inputs, io.outputs, {})
+    ir.set(io.outputs[0][0], b * BLOCK)
+  }
+
+  // обратное интегрирование Шрёдера
+  let sum = 0
+  const edc = new Float32Array(ir.length)
+  for (let i = ir.length - 1; i >= 0; i--) { sum += ir[i] * ir[i]; edc[i] = sum }
+  const ref = edc[0] || 1e-30
+  const dbAt = (i) => 10 * Math.log10(Math.max(1e-30, edc[i] / ref))
+  const findDb = (target) => {
+    for (let i = 0; i < edc.length; i++) if (dbAt(i) <= target) return i / FS
+    return null
+  }
+  const t5 = findDb(-5)
+  const t25 = findDb(-25)
+  const rt60 = t5 !== null && t25 !== null ? (t25 - t5) * 3 : null
+  return { test: 'decay', rt60Target, damping, rt60Estimate: rt60 ? +rt60.toFixed(2) : null, peak: +peakOf(ir).toFixed(4) }
+}
+
+const results = [testSpatializer(), testReverb(), testDecay(1.3, 0.5), testDecay(0.4, 0.2), testDecay(3.0, 0.8)]
+console.log(JSON.stringify(results, null, 2))
+const failed = JSON.stringify(results).includes('"nan":') && results.some((r) => JSON.stringify(r).match(/"nan":[1-9]/))
+const diverged = results.some((r) => r.firstBadBlock >= 0)
+if (failed || diverged) {
+  console.error('DSP TEST: провал')
+  process.exit(1)
+}
+console.log('DSP TEST: ок')

@@ -4,6 +4,7 @@ import {
   saveLocal, loadLocal, resetState, exportJSON, importJSON,
 } from '../state.js'
 import { folder, slider, select, toggle, color, text, buttons, note, el, refreshAll, group, disposeGroup } from './controls.js'
+import { SIGNALS } from '../audio/signals.js'
 
 const materialOptions = Object.fromEntries(Object.entries(MATERIALS).map(([k, m]) => [k, `${m.label} · α=${m.alpha}`]))
 
@@ -198,6 +199,7 @@ export function buildPanel(root, api) {
   toggle(vis, { label: 'Сетка пола', path: 'visual.grid' })
   toggle(vis, { label: 'Оси координат', path: 'visual.axes' })
   toggle(vis, { label: 'Связь и проекции', path: 'visual.link' })
+  toggle(vis, { label: 'Лучи отражений', path: 'visual.rays' })
   toggle(vis, { label: 'Подписи', path: 'visual.labels' })
   toggle(vis, { label: 'Тени', path: 'visual.shadows' })
   toggle(vis, { label: 'Туман', path: 'visual.fog' })
@@ -217,17 +219,29 @@ export function buildPanel(root, api) {
   toggle(cam, { label: 'Автоповорот', path: 'camera.autoRotate' })
   slider(cam, { label: 'Скорость', path: 'camera.autoRotateSpeed', min: 0.1, max: 4, step: 0.1 })
 
-  /* ------------------------- аудио (задел) ------------------------- */
-  const aud = folder(root, 'Аудио-движок', '🎚️', false)
-  note(aud, '<span class="tag">заглушка</span> Каркас: параметры уже хранятся в состоянии и уходят в движок. Физику (HRTF, отражения, окклюзию, доплер) подключим следующим шагом.')
+  /* ------------------------- аудио-движок ------------------------- */
+  const aud = folder(root, 'Аудио-движок', '🎧', true)
+  note(aud, 'Свой DSP в AudioWorklet: линии задержки на каждое ухо (ITD и доплер), затенение головой, ушная раковина, воздушное поглощение, зеркальные источники и FDN-реверберация из материалов комнаты. Наушники обязательны.')
   toggle(aud, { label: 'Включить', path: 'audio.enabled' })
   slider(aud, { label: 'Громкость', path: 'audio.master', min: 0, max: 1, step: 0.01 })
-  select(aud, { label: 'Затухание', path: 'audio.model', options: { inverse: '1/r (реалистичное)', linear: 'Линейное', exponential: 'Экспоненциальное' } })
-  slider(aud, { label: 'Rolloff', path: 'audio.rolloff', min: 0, max: 4, step: 0.05 })
-  slider(aud, { label: 'Ref. distance', path: 'audio.refDistance', min: 0.1, max: 10, step: 0.1 })
-  slider(aud, { label: 'Max distance', path: 'audio.maxDistance', min: 1, max: 200, step: 1 })
-  toggle(aud, { label: 'Реверберация', path: 'audio.reverb' })
-  toggle(aud, { label: 'HRTF (бинаурал)', path: 'audio.hrtf' })
+  select(aud, { label: 'Сигнал', path: 'audio.signal', options: SIGNALS, onChange: (v) => api.setSignal(v) })
+  slider(aud, { label: 'Частота, Гц', path: 'audio.freq', min: 40, max: 4000, step: 1, onChange: () => api.setSignal(get('audio.signal')) })
+  buttons(aud, [{ label: 'Загрузить файл…', onClick: () => api.pickFile() }])
+
+  const phys = folder(root, 'Физика звука', '🌐', true)
+  toggle(phys, { label: 'ITD (задержка)', path: 'audio.itd' })
+  toggle(phys, { label: 'Тень головы', path: 'audio.shadow' })
+  toggle(phys, { label: 'Ушная раковина', path: 'audio.pinna' })
+  toggle(phys, { label: 'Воздух', path: 'audio.air' })
+  toggle(phys, { label: 'Доплер', path: 'audio.doppler' })
+  toggle(phys, { label: 'Ранние отражения', path: 'audio.reflections' })
+  select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (30 путей)' }, onChange: (v) => set('audio.order', Number(v)) })
+  slider(phys, { label: 'Уровень отраж.', path: 'audio.reflectionGain', min: 0, max: 2, step: 0.01 })
+  toggle(phys, { label: 'Реверберация', path: 'audio.reverb' })
+  slider(phys, { label: 'Кол-во реверба', path: 'audio.reverbMix', min: 0, max: 2, step: 0.01 })
+  slider(phys, { label: 'Демпфирование', path: 'audio.damping', min: 0, max: 1, step: 0.01 })
+  slider(phys, { label: 'Мин. дистанция', path: 'audio.minDistance', min: 0.05, max: 2, step: 0.05 })
+  note(phys, 'RT60 и предзадержка берутся из объёма комнаты и поглощения материалов — меняйте материалы стен и слушайте разницу.')
 
   /* ------------------------- сцена ------------------------- */
   const scene = folder(root, 'Сцена', '💾', false)

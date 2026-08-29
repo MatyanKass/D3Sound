@@ -34,6 +34,7 @@ app.whenReady().then(async () => {
         window.D3.addObject('sphere')
         const c = window.D3.addObject('cylinder')
         window.D3.select(c.id)
+        window.D3.set('audio.enabled', true)
       }
       return {
         hasD3: !!window.D3,
@@ -49,7 +50,21 @@ app.whenReady().then(async () => {
     errors.push('eval: ' + e.message)
   }
 
-  await new Promise((r) => setTimeout(r, 1500))
+  await new Promise((r) => setTimeout(r, 3000))
+  try {
+    const audio = await win.webContents.executeJavaScript(`(() => {
+      const m = window.D3.audio.metrics
+      const ctx = window.D3.audio.context
+      return { state: m.state, paths: m.paths, level: m.level, rt60: m.rt60, sampleRate: m.sampleRate, ctxState: ctx && ctx.state }
+    })()`)
+    console.log('AUDIO', JSON.stringify(audio))
+    const t1 = await win.webContents.executeJavaScript('window.D3.audio.context.currentTime')
+    await new Promise((r) => setTimeout(r, 1000))
+    const t2 = await win.webContents.executeJavaScript('window.D3.audio.context.currentTime')
+    console.log('CLOCK', JSON.stringify({ t1, t2, advanced: +(t2 - t1).toFixed(3) }))
+    const dsp = await win.webContents.executeJavaScript('window.D3.selfTest()')
+    console.log('DSP', JSON.stringify(dsp))
+  } catch (e) { errors.push('audio eval: ' + e.message) }
 
   try {
     const image = await win.webContents.capturePage()
