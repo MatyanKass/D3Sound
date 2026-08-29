@@ -1,5 +1,6 @@
 import {
-  MATERIALS, ROOM_PRESETS, LIGHT_PRESETS, OBJECT_DEFAULTS,
+  MATERIALS, ROOM_PRESETS, LIGHT_PRESETS, OBJECT_DEFAULTS, AIR_PRESETS,
+  pressureFromAltitude, altitudeFromPressure,
   getState, get, set, patch, addObject, removeObject, duplicateObject, clearObjects, objectIndex,
   saveLocal, loadLocal, resetState, exportJSON, importJSON,
 } from '../state.js'
@@ -55,8 +56,34 @@ export function buildPanel(root, api) {
   select(room, { label: 'Потолок', path: 'room.ceiling', options: materialOptions, onChange: markCustom })
   toggle(room, { label: 'Рисовать потолок', path: 'room.ceilingVisible' })
   slider(room, { label: 'Прозр. стен', path: 'room.wallOpacity', min: 0, max: 1, step: 0.01 })
-  slider(room, { label: 'Температура, °C', path: 'room.temperature', min: -20, max: 50, step: 0.5 })
-  slider(room, { label: 'Влажность, %', path: 'room.humidity', min: 0, max: 100, step: 1 })
+
+  select(room, {
+    label: 'Среда', path: 'room.airPreset',
+    options: { custom: 'Своя', ...Object.fromEntries(Object.entries(AIR_PRESETS).map(([k, p]) => [k, p.label])) },
+    onChange: (key) => {
+      const a = AIR_PRESETS[key]
+      if (!a) return
+      patch({
+        'room.temperature': a.temperature,
+        'room.humidity': a.humidity,
+        'room.pressure': a.pressure,
+        'room.altitude': Math.round(altitudeFromPressure(a.pressure)),
+      })
+      refreshAll()
+    },
+  })
+  const markAir = () => set('room.airPreset', 'custom')
+  slider(room, { label: 'Температура, °C', path: 'room.temperature', min: -40, max: 90, step: 0.5, onChange: markAir })
+  slider(room, { label: 'Влажность, %', path: 'room.humidity', min: 0, max: 100, step: 1, onChange: markAir })
+  slider(room, {
+    label: 'Давление, кПа', path: 'room.pressure', min: 20, max: 110, step: 0.1,
+    onChange: (v) => { markAir(); set('room.altitude', Math.round(altitudeFromPressure(v))); refreshAll() },
+  })
+  slider(room, {
+    label: 'Высота, м', path: 'room.altitude', min: 0, max: 8000, step: 10,
+    onChange: (v) => { markAir(); set('room.pressure', Math.round(pressureFromAltitude(v) * 1000) / 1000); refreshAll() },
+  })
+  note(room, 'Скорость звука, плотность и поглощение ВЧ считаются из этих параметров (ISO 9613-1) и показаны в телеметрии справа.')
   buttons(room, [
     { label: 'Вписать вид', onClick: () => api.fitScene() },
     { label: 'Куб 6×6×3', onClick: () => { patch({ 'room.width': 6, 'room.depth': 6, 'room.height': 3, 'room.preset': 'custom' }); api.fitScene(); refreshAll() } },
@@ -232,6 +259,8 @@ export function buildPanel(root, api) {
   toggle(vis, { label: 'Связь и проекции', path: 'visual.link' })
   toggle(vis, { label: 'Зеркальные лучи', path: 'visual.rays' })
   toggle(vis, { label: 'Лучи трассировки', path: 'visual.rayPaths' })
+  toggle(vis, { label: 'Фронт волны (физ.)', path: 'visual.wavefront' })
+  slider(vis, { label: 'Замедление ×', path: 'visual.wavefrontSlow', min: 1, max: 400, step: 1 })
   toggle(vis, { label: 'Подписи', path: 'visual.labels' })
   toggle(vis, { label: 'Тени', path: 'visual.shadows' })
   toggle(vis, { label: 'Туман', path: 'visual.fog' })
@@ -258,7 +287,11 @@ export function buildPanel(root, api) {
   slider(aud, { label: 'Громкость', path: 'audio.master', min: 0, max: 1, step: 0.01 })
   select(aud, { label: 'Сигнал', path: 'audio.signal', options: SIGNALS, onChange: (v) => api.setSignal(v) })
   slider(aud, { label: 'Частота, Гц', path: 'audio.freq', min: 40, max: 4000, step: 1, onChange: () => api.setSignal(get('audio.signal')) })
-  buttons(aud, [{ label: 'Загрузить свой файл…', onClick: () => api.pickFile() }])
+  buttons(aud, [
+    { label: '👏 Хлопок (Q)', accent: true, onClick: () => api.fireImpulse() },
+    { label: 'Загрузить файл…', onClick: () => api.pickFile() },
+  ])
+  note(aud, 'Хлопок — одиночный импульс: слышно и видно, что звук идёт до слушателя реальное время (в соборе это уже больше 100 мс).')
 
   el('div', null, aud).innerHTML = '<p class="note" style="margin:4px 0 2px">Встроенные треки (Portal / Portal Stories: Mel):</p>'
   const trackGrid = el('div', 'btn-group btn-group--wrap', aud)

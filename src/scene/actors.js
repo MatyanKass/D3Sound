@@ -62,6 +62,16 @@ export class SourceActor {
       this.group.add(w)
     }
 
+    // фронт «хлопка» — идёт с настоящей скоростью звука
+    this.shock = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 32, 20),
+      new THREE.MeshBasicMaterial({ color: 0xffe9c4, transparent: true, opacity: 0, wireframe: true, depthWrite: false })
+    )
+    this.shock.visible = false
+    this.group.add(this.shock)
+    this.shockAge = -1
+    this.prevR = [0, 0, 0]
+
     // направление (для будущей диаграммы направленности)
     this.dirArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 0.7, 0xff6b4a, 0.16, 0.09)
     this.group.add(this.dirArrow)
@@ -115,19 +125,65 @@ export class SourceActor {
     this.floorRing.visible = this.dropLine.visible = state.visual.link
   }
 
-  animate(dt, t, state) {
+  /** Запустить фронт от одиночного хлопка. */
+  fireShock() { this.shockAge = 0 }
+
+  /**
+   * ctx = { c, dist } — скорость звука и расстояние до слушателя.
+   * Возвращает true в тот кадр, когда фронт дошёл до слушателя.
+   */
+  animate(dt, t, state, ctx) {
     const s = state.source
-    if (!s.waves) return
-    const period = 1.6 / Math.max(0.1, s.waveSpeed)
-    const maxR = Math.max(0.8, Math.min(state.room.width, state.room.depth) * 0.28)
-    this.waves.forEach((w, i) => {
-      const phase = ((t / period) + i / this.waves.length) % 1
-      const r = 0.1 + phase * maxR
-      w.scale.setScalar(r)
-      w.material.opacity = 0.26 * (1 - phase) * (0.4 + s.gain * 0.6)
-    })
+    const v = state.visual
+    const c = (ctx && ctx.c) || 343
+    const dist = (ctx && ctx.dist) || 0
+    let reached = false
+
     const pulse = 1 + Math.sin(t * 4) * 0.05 * s.gain
     this.core.scale.setScalar(s.size * pulse)
+
+    // --- периодические фронты
+    const room = state.room
+    const maxR = v.wavefront
+      ? Math.max(1.5, Math.hypot(room.width, room.height, room.depth) * 0.6)
+      : Math.max(0.8, Math.min(room.width, room.depth) * 0.28)
+    // в физическом режиме фронт идёт со скоростью звука, только замедленной для глаза
+    const speed = v.wavefront
+      ? c / Math.max(1, v.wavefrontSlow)
+      : maxR / (1.6 / Math.max(0.1, s.waveSpeed))
+    const period = maxR / Math.max(0.01, speed)
+
+    if (s.waves) {
+      this.waves.forEach((w, i) => {
+        const phase = ((t / period) + i / this.waves.length) % 1
+        const r = 0.1 + phase * maxR
+        if (v.wavefront && dist > 0 && this.prevR[i] < dist && r >= dist) reached = true
+        this.prevR[i] = r
+        w.visible = true
+        w.scale.setScalar(r)
+        w.material.opacity = 0.26 * (1 - phase) * (0.4 + s.gain * 0.6)
+      })
+    } else {
+      for (const w of this.waves) w.visible = false
+    }
+
+    // --- одиночный фронт «хлопка»: реальная скорость, без замедления
+    if (this.shockAge >= 0) {
+      this.shockAge += dt
+      const r = c * this.shockAge
+      const limit = Math.hypot(room.width, room.height, room.depth) * 1.1
+      if (r > limit) {
+        this.shockAge = -1
+        this.shock.visible = false
+      } else {
+        this.shock.visible = true
+        this.shock.scale.setScalar(Math.max(0.05, r))
+        this.shock.material.opacity = 0.5 * (1 - r / limit)
+        if (dist > 0 && r >= dist && r - c * dt < dist) reached = true
+      }
+    }
+
+    return reached
   }
 }
 
@@ -181,7 +237,11 @@ export class ListenerActor {
     )
     this.floorRing.rotation.x = -Math.PI / 2
     scene.add(this.floorRing)
+    this.flashT = 0
   }
+
+  /** Отметить приход волны. */
+  flash() { this.flashT = 0.45 }
 
   update(state) {
     const l = state.listener
@@ -214,7 +274,11 @@ export class ListenerActor {
   }
 
   animate(dt, t) {
-    this.skin.emissiveIntensity = 0.5 + Math.sin(t * 2) * 0.12
+    const flash = this.flashT > 0 ? this.flashT / 0.45 : 0
+    if (this.flashT > 0) this.flashT = Math.max(0, this.flashT - dt)
+    this.skin.emissiveIntensity = 0.5 + Math.sin(t * 2) * 0.12 + flash * 2.4
+    this.floorRing.material.opacity = 0.5 + flash * 0.5
+    this.floorRing.scale.setScalar(1 + flash * 0.8)
   }
 }
 

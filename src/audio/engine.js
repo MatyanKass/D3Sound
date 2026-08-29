@@ -17,8 +17,8 @@ import reverbSrc from './worklets/reverb.js?raw'
 import { computeImagePaths, binauralTaps, reverbSend } from './physics.js'
 import { buildAcousticScene } from './geometry.js'
 import { traceScene, directPath } from './raytracer.js'
-import { sabineRT60, speedOfSound } from '../state.js'
-import { createSignalNode, decodeFile } from './signals.js'
+import { sabineRT60, airOf } from '../state.js'
+import { createSignalNode, decodeFile, impulseBuffer } from './signals.js'
 import { trackUrl } from './tracks.js'
 
 const LINE_RATIOS = [1.0, 1.21, 1.47, 1.73, 2.03, 2.29, 2.61, 2.93]
@@ -54,6 +54,7 @@ export function createEngine() {
   let lastDirectDelay = null
 
   const trackCache = new Map()
+  let impulse = null
   let metrics = {
     paths: 0, doppler: 0, rt60: 0, latency: 0, level: -120,
     state: 'выкл', sampleRate: 0, fileName: null, rays: 0, traceMs: 0, occlusion: 0,
@@ -182,7 +183,8 @@ export function createEngine() {
     if (!ready) { ensure(state); return metrics }
     if (ctx.state === 'suspended') ctx.resume()
 
-    const c = speedOfSound(state.room.temperature)
+    const air = airOf(state.room)
+    const c = air.c
     const S = [state.source.x, state.source.y, state.source.z]
     const L = [state.listener.x, state.listener.y, state.listener.z]
 
@@ -231,7 +233,7 @@ export function createEngine() {
     }
 
     /* --- 4. бинауральные отводы --- */
-    let taps = binauralTaps(paths, state, c)
+    let taps = binauralTaps(paths, state, air)
     applyDoppler(taps, au, dt)
     if (taps.length > MAX_TAPS) {
       const head = taps[0]
@@ -293,6 +295,13 @@ export function createEngine() {
       state: 'работает',
       sampleRate: ctx.sampleRate,
       fileName,
+      c,
+      airDensity: air.rho,
+      impedance: air.z,
+      alpha1k: air.alpha1k,
+      alpha4k: air.alpha4k,
+      alpha8k: air.alpha8k,
+      arrivalMs: direct.delay * 1000,
       rays: trace ? trace.stats.rays : 0,
       traceMs: trace ? trace.stats.ms : 0,
       traceTaps: trace ? trace.taps.length : 0,
@@ -324,6 +333,21 @@ export function createEngine() {
     }
   }
 
+  /** Одиночный хлопок: слышно, что звук доходит не мгновенно. */
+  function fireImpulse(state) {
+    if (!ready || !ctx) { ensure(state); return false }
+    if (ctx.state === 'suspended') ctx.resume()
+    if (!impulse) impulse = impulseBuffer(ctx)
+    const src = ctx.createBufferSource()
+    src.buffer = impulse
+    const g = ctx.createGain()
+    g.gain.value = 1.6
+    src.connect(g).connect(spat)
+    src.onended = () => { try { src.disconnect(); g.disconnect() } catch {} }
+    src.start(ctx.currentTime)
+    return true
+  }
+
   function stop() {
     if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
   }
@@ -331,6 +355,7 @@ export function createEngine() {
   return {
     tick,
     stop,
+    fireImpulse,
     loadFile,
     loadTrack,
     invalidateGeometry,

@@ -13,7 +13,7 @@ import { computeImagePaths, binauralTaps } from './audio/physics.js'
 import { TRACKS, trackById } from './audio/tracks.js'
 import { buildAcousticScene } from './audio/geometry.js'
 import { traceScene } from './audio/raytracer.js'
-import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex } from './state.js'
+import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex, airOf } from './state.js'
 
 const canvas = document.getElementById('viewport')
 const view = createViewport(canvas)
@@ -242,6 +242,14 @@ const api = {
   },
   setSignal: (type) => audio.setSignal(type, state()),
   setMoveMode: (mode) => { set('movement.mode', mode); controller.setMode(mode) },
+  fireImpulse: () => {
+    if (!state().audio.enabled) { set('audio.enabled', true); refreshAll() }
+    audio.fireImpulse(state())
+    source.fireShock()
+    const st = state()
+    const d = Math.hypot(st.source.x - st.listener.x, st.source.y - st.listener.y, st.source.z - st.listener.z)
+    toast('Хлопок: дойдёт за ' + (d / airOf(st.room).c * 1000).toFixed(1) + ' мс (' + d.toFixed(1) + ' м)')
+  },
   requestLock: () => controller.requestLock(),
   playTrack: async (id) => {
     const track = trackById(id)
@@ -309,6 +317,7 @@ addEventListener('keydown', (e) => {
     case '3': api.setView('side'); break
     case '4': api.setView('top'); break
     case 'f': api.fitScene(); break
+    case 'q': api.fireImpulse(); break
     case 'm': {
       const order = ['orbit', 'walk', 'drone']
       const next = order[(order.indexOf(state().movement.mode) + 1) % order.length]
@@ -347,7 +356,10 @@ api.fitScene()
 
 view.onFrame((dt, t) => {
   controller.update(dt)
-  source.animate(dt, t, state())
+  const st = state()
+  const air = airOf(st.room)
+  const distSL = Math.hypot(st.source.x - st.listener.x, st.source.y - st.listener.y, st.source.z - st.listener.z)
+  if (source.animate(dt, t, st, { c: air.c, dist: distSL })) listener.flash()
   listener.animate(dt, t)
   ring.animate(dt, t, view.camera)
   const metrics = audio.tick(dt, state())
@@ -358,5 +370,5 @@ view.onFrame((dt, t) => {
 })
 
 // удобно для отладки из консоли
-window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps,
+window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, air: () => airOf(getState().room), fireImpulse: () => api.fireImpulse(), playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps,
   trace: (n) => { const st = getState(); const sc = buildAcousticScene(st); return traceScene(sc, [st.source.x, st.source.y, st.source.z], [st.listener.x, st.listener.y, st.listener.z], 343, { rays: n, order: st.audio.rayOrder }) } }

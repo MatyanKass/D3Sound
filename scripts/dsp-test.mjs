@@ -5,7 +5,9 @@
  * Запуск: node scripts/dsp-test.mjs
  */
 import { readFileSync } from 'node:fs'
-import { DEFAULT_STATE, sabineRT60 } from '../src/state.js'
+import { DEFAULT_STATE, sabineRT60, airOf } from '../src/state.js'
+import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
+import { binauralTaps } from '../src/audio/physics.js'
 import { buildAcousticScene } from '../src/audio/geometry.js'
 import { traceScene, directPath } from '../src/audio/raytracer.js'
 import { fileURLToPath } from 'node:url'
@@ -215,14 +217,88 @@ function testRaytracer(rays = 256) {
   }
 }
 
+/** Модель воздуха против табличных значений ISO 9613-1. */
+function testAir() {
+  const at = (T, H, P) => ({
+    c: +soundSpeed(T, H, P).toFixed(2),
+    rho: +airDensity(T, H, P).toFixed(4),
+    a1k: +(absorptionDbPerMeter(1000, T, H, P) * 1000).toFixed(1),
+    a4k: +(absorptionDbPerMeter(4000, T, H, P) * 1000).toFixed(1),
+    a8k: +(absorptionDbPerMeter(8000, T, H, P) * 1000).toFixed(0),
+  })
+  const dry20 = at(20, 0, 101.325)
+  const wet20 = at(20, 50, 101.325)
+  const cold = at(0, 50, 101.325)
+  const mountain = at(2, 40, +pressureFromAltitude(3000).toFixed(2))
+  // ожидания: c(20°C, сухо) = 343.2 м/с, ρ = 1.204, α растёт с частотой
+  const ok =
+    Math.abs(dry20.c - 343.2) < 0.5 &&
+    Math.abs(dry20.rho - 1.204) < 0.005 &&
+    wet20.c > dry20.c &&
+    cold.c < dry20.c &&
+    mountain.rho < dry20.rho * 0.8 &&
+    wet20.a1k < wet20.a4k && wet20.a4k < wet20.a8k &&
+    Math.abs(wet20.a1k - 5.0) < 1.5 && Math.abs(wet20.a4k - 29) < 6
+  return { test: 'air', dry20, wet20, cold, mountain, ok }
+}
+
+/**
+ * Реальное дохождение: импульс на входе должен выйти ровно через dist/c.
+ * Прогоняем спатиализатор с настоящими отводами из физики.
+ */
+function testPropagation(distance = 36, temp = 20) {
+  const Proc = loadProcessor('spatializer.js')
+  const p = new Proc()
+  const io = makeIO(1, [2, 1])
+
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.room = { ...state.room, width: 40, depth: 60, height: 14, temperature: temp }
+  state.source = { ...state.source, x: 0, y: 1.6, z: -distance / 2 }
+  state.listener = { ...state.listener, x: 0, y: 1.6, z: distance / 2, yaw: 0 }
+  const air = airOf(state.room)
+  const c = air.c
+  const dist = distance
+  const path = { order: 0, delay: dist / c, dist, gain: 1 / dist, dir: [0, 0, -1], alpha: 0 }
+  const taps = binauralTaps([path], state, air)
+
+  p.port.onmessage({ data: { type: 'taps', taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, fl: t.fl, fr: t.fr, notch: 0, notchDb: 0 })), send: 0, doppler: true } })
+
+  const blocks = Math.ceil((0.4 * FS) / BLOCK)
+  const out = new Float32Array(blocks * BLOCK)
+  for (let b = 0; b < blocks; b++) {
+    const inp = io.inputs[0][0]
+    inp.fill(0)
+    if (b === 0) inp[0] = 1
+    p.process(io.inputs, io.outputs, {})
+    out.set(io.outputs[0][0], b * BLOCK)
+  }
+  let onset = -1
+  const thr = Math.max(1e-6, (1 / dist) * 0.02)
+  for (let i = 0; i < out.length; i++) if (Math.abs(out[i]) > thr) { onset = i; break }
+
+  const expectedMs = (dist / c + state.listener.headSize / c) * 1000
+  const measuredMs = onset < 0 ? null : (onset / FS) * 1000
+  return {
+    test: 'propagation',
+    distance, temp,
+    c: +c.toFixed(1),
+    expectedMs: +expectedMs.toFixed(2),
+    measuredMs: measuredMs === null ? null : +measuredMs.toFixed(2),
+    errorMs: measuredMs === null ? null : +(measuredMs - expectedMs).toFixed(2),
+    ok: measuredMs !== null && Math.abs(measuredMs - expectedMs) < 1.0,
+  }
+}
+
 const results = [
+  testAir(),
+  testPropagation(36, 20), testPropagation(36, -20), testPropagation(4, 20),
   testSpatializer(), testReverb(),
   testDecay(1.3, 0.5), testDecay(0.4, 0.2), testDecay(3.0, 0.8),
   testRaytracer(128), testRaytracer(256), testRaytracer(512),
 ]
 console.log(JSON.stringify(results, null, 2))
 const failed = JSON.stringify(results).includes('"nan":') && results.some((r) => JSON.stringify(r).match(/"nan":[1-9]/))
-const diverged = results.some((r) => r.firstBadBlock >= 0) || results.some((r) => r.badTaps)
+const diverged = results.some((r) => r.firstBadBlock >= 0) || results.some((r) => r.badTaps) || results.some((r) => r.ok === false)
 if (failed || diverged) {
   console.error('DSP TEST: провал')
   process.exit(1)

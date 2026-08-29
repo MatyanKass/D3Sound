@@ -6,7 +6,7 @@
  * Система координат: X — вправо, Y — вверх, Z — на зрителя.
  * Слушатель смотрит в -Z при yaw = 0.
  */
-import { MATERIALS, speedOfSound } from '../state.js'
+import { MATERIALS, airOf } from '../state.js'
 import { occlusion } from './geometry.js'
 
 const DEG = Math.PI / 180
@@ -31,7 +31,7 @@ export function roomPlanes(room) {
  */
 export function computeImagePaths(state, scene, order = 1) {
   const room = state.room
-  const c = speedOfSound(room.temperature)
+  const c = airOf(room).c
   const S = [state.source.x, state.source.y, state.source.z]
   const L = [state.listener.x, state.listener.y, state.listener.z]
   const planes = roomPlanes(room)
@@ -118,25 +118,17 @@ export function toListenerFrame(dir, listener) {
 }
 
 /**
- * Воздушное поглощение: чем дальше, тем меньше высоких.
- * Грубая, но правдоподобная модель — частота среза одного полюса.
- */
-export function airCutoff(dist, humidity = 50, temp = 20) {
-  const dry = 1 + (60 - Math.min(90, humidity)) / 100
-  const k = 0.055 * dry * (1 + Math.max(0, 25 - temp) * 0.004)
-  return clamp(20000 / (1 + k * dist * dist * 0.35 + k * dist), 900, 20000)
-}
-
-/**
  * Бинауральные параметры путей: раздельные задержки и АЧХ для ушей.
  * Модель: сферическая голова (ITD по Вудворту), теневой фильтр по углу к уху,
  * ушная раковина как подвижный вырез для высоты, воздух и материал стены.
  *
  * paths — массив { delay, gain, dir, alpha, order, dist? }.
+ * air — модель среды из state.airOf(room).
  */
-export function binauralTaps(paths, state, c) {
+export function binauralTaps(paths, state, air) {
   const a = Math.max(0.06, state.listener.headSize)
   const au = state.audio
+  const c = air.c
   const baseDelay = a / c
   const taps = []
 
@@ -178,9 +170,13 @@ export function binauralTaps(paths, state, c) {
     }
 
     if (au.air) {
-      const fAir = airCutoff(dist, state.room.humidity, state.room.temperature)
+      // ISO 9613-1: срез по дистанции плюс широкополосная потеря
+      const fAir = air.cutoffForDistance(dist)
       cutL = harmonic(cutL, fAir)
       cutR = harmonic(cutR, fAir)
+      const gAir = air.gainForDistance(dist)
+      gainL *= gAir
+      gainR *= gAir
     }
 
     if (path.order > 0) {

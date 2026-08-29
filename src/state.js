@@ -4,6 +4,10 @@
  * Пути указываются точками: set('room.width', 8).
  */
 
+import { createAirModel, AIR_PRESETS, pressureFromAltitude, altitudeFromPressure } from './audio/air.js'
+
+export { AIR_PRESETS, pressureFromAltitude, altitudeFromPressure }
+
 /** Акустические материалы. alpha — коэффициент поглощения (~500 Гц), пригодится физике. */
 export const MATERIALS = {
   concrete: { label: 'Бетон',         alpha: 0.02, color: 0x8e9199, rough: 0.95, metal: 0.0 },
@@ -42,8 +46,11 @@ export const DEFAULT_STATE = {
     walls: 'drywall', floor: 'wood', ceiling: 'drywall',
     ceilingVisible: false,
     wallOpacity: 0.55,
-    temperature: 20,
-    humidity: 50,
+    airPreset: 'room',
+    temperature: 20,      // °C
+    humidity: 45,         // %
+    pressure: 101.325,    // кПа
+    altitude: 0,          // м над уровнем моря (задаёт давление)
   },
   source: {
     x: 2, y: 1.4, z: -2.5,
@@ -66,6 +73,8 @@ export const DEFAULT_STATE = {
     grid: true,
     rays: true,
     rayPaths: true,
+    wavefront: true,        // фронт волны идёт с реальной скоростью звука
+    wavefrontSlow: 60,      // во сколько раз замедлить показ
     axes: false,
     walls: true,
     link: true,
@@ -219,10 +228,26 @@ export function importJSON() {
 
 /* ---------- производные величины (простая физика) ---------- */
 
-/** Скорость звука в воздухе, м/с (зависит от температуры). */
-export function speedOfSound(tempC) {
-  const t = tempC === undefined ? state.room.temperature : tempC
-  return 331.3 * Math.sqrt(1 + t / 273.15)
+let airCache = { key: '', model: null }
+
+/**
+ * Модель воздуха для комнаты: скорость звука, плотность, импеданс, поглощение.
+ * Пересчитывается только при изменении параметров среды.
+ */
+export function airOf(room) {
+  const r = room || state.room
+  const t = r.temperature ?? 20
+  const h = r.humidity ?? 45
+  const p = r.pressure ?? 101.325
+  const key = t + '|' + h + '|' + p
+  if (airCache.key !== key) airCache = { key, model: createAirModel(t, h, p) }
+  return airCache.model
+}
+
+/** Скорость звука в воздухе, м/с (температура, влажность, давление). */
+export function speedOfSound(room) {
+  if (typeof room === 'number') return airOf({ ...state.room, temperature: room }).c
+  return airOf(room).c
 }
 
 /** Оценка RT60 по Сэбину — предварительная, без частотной зависимости. */
@@ -241,7 +266,7 @@ export function sabineRT60(room) {
 /** Первые собственные (модальные) частоты комнаты. */
 export function roomModes(room, count = 5) {
   const r = room || state.room
-  const c = speedOfSound(r.temperature)
+  const c = speedOfSound(r)
   const dims = [r.width, r.height, r.depth]
   const out = []
   for (let p = 0; p <= 2; p++)

@@ -51,6 +51,21 @@ export function clickBuffer(ctx, period = 0.7) {
   return buf
 }
 
+/** Одиночный щелчок для замера времени прихода. */
+export function impulseBuffer(ctx) {
+  const len = Math.floor(ctx.sampleRate * 0.03)
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate)
+  const d = buf.getChannelData(0)
+  const burst = Math.floor(ctx.sampleRate * 0.003)
+  let lp = 0
+  for (let i = 0; i < burst; i++) {
+    const env = Math.exp(-i / (burst * 0.22))
+    lp += 0.5 * ((Math.random() * 2 - 1) - lp)
+    d[i] = lp * env
+  }
+  return buf
+}
+
 /** Логарифмический свип — слышно, как комната окрашивает разные частоты. */
 export function sweepBuffer(ctx, seconds = 3, f0 = 100, f1 = 8000) {
   const len = Math.floor(ctx.sampleRate * seconds)

@@ -1,4 +1,4 @@
-import { speedOfSound, sabineRT60, roomModes } from '../state.js'
+import { airOf, sabineRT60, roomModes } from '../state.js'
 
 /**
  * Информационная панель: геометрия «источник ↔ слушатель» и простая
@@ -17,8 +17,14 @@ export function createHUD(root) {
     <h2>Комната</h2>
     <div class="hud__row"><span>Объём</span><b data-k="vol">—</b></div>
     <div class="hud__row"><span>RT60 (Сэбин)</span><b data-k="rt60">—</b></div>
-    <div class="hud__row"><span>Скорость звука</span><b data-k="c">—</b></div>
     <div class="hud__row"><span>Моды</span><b data-k="modes">—</b></div>
+    <hr>
+    <h2>Воздух</h2>
+    <div class="hud__row"><span>Скорость звука</span><b data-k="c">—</b></div>
+    <div class="hud__row"><span>Плотность</span><b data-k="rho">—</b></div>
+    <div class="hud__row"><span>Импеданс ρc</span><b data-k="z">—</b></div>
+    <div class="hud__row"><span>α 1/4/8 кГц</span><b data-k="alpha">—</b></div>
+    <div class="hud__row"><span>Потеря в пути</span><b data-k="airloss">—</b></div>
     <hr>
     <h2>Движок</h2>
     <div class="hud__row"><span>Состояние</span><b data-k="eng">—</b></div>
@@ -51,7 +57,8 @@ export function createHUD(root) {
     const az = Math.atan2(lx, -lz) * 180 / Math.PI
     const elev = dist > 1e-6 ? Math.asin(dy / dist) * 180 / Math.PI : 0
 
-    const c = speedOfSound(r.temperature)
+    const air = airOf(r)
+    const c = air.c
     const azRad = Math.abs(az) * Math.PI / 180
     const itd = (l.headSize / c) * (Math.min(azRad, Math.PI) + Math.sin(Math.min(azRad, Math.PI))) * 1000
     const spl = dist > 0.01 ? -20 * Math.log10(dist) : 0
@@ -68,6 +75,10 @@ export function createHUD(root) {
     out.rt60.textContent = sabineRT60(r).toFixed(2) + ' с'
     if (metrics && metrics.rt60Rays) out.rt60.textContent += ' → ' + metrics.rt60.toFixed(2)
     out.c.textContent = c.toFixed(1) + ' м/с'
+    out.rho.textContent = air.rho.toFixed(3) + ' кг/м³'
+    out.z.textContent = air.z.toFixed(0) + ' Па·с/м'
+    out.alpha.textContent = air.alpha1k.toFixed(1) + '/' + air.alpha4k.toFixed(0) + '/' + air.alpha8k.toFixed(0) + ' дБ/км'
+    out.airloss.textContent = (air.alphaAt(4000) * dist).toFixed(2) + ' дБ @4к'
     out.modes.textContent = roomModes(r, 3).map((m) => m.f.toFixed(0)).join(' / ') + ' Гц'
     if (metrics) {
       out.eng.textContent = metrics.state
