@@ -145,8 +145,13 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
         const vx = L[0] - qx, vy = L[1] - qy, vz = L[2] - qz
         const dLP = Math.sqrt(vx * vx + vy * vy + vz * vz)
         const arrival = (dist + dLP) / c
-        if (dLP > 0.08 && arrival < o.irSeconds && !occludedFast(scene, qx, qy, qz, L[0], L[1], L[2], shadowHit)) {
-          const inv = 1 / dLP
+        // сначала прикидываем вклад: проверка видимости дорогая, а вкладов
+        // ниже порога слышимости в хвосте большинство
+        const inv0 = dLP > 1e-6 ? 1 / dLP : 0
+        const rough = total * receiverR2 * inv0 * inv0
+        if (dLP > 0.08 && arrival < o.irSeconds && rough > o.energyFloor * 0.02
+            && !occludedFast(scene, qx, qy, qz, L[0], L[1], L[2], shadowHit)) {
+          const inv = inv0
           const tx = vx * inv, ty = vy * inv, tz = vz * inv
           let cosN = tx * hit.nx + ty * hit.ny + tz * hit.nz
           if (cosN < 0) cosN = -cosN

@@ -9,7 +9,10 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-import { DEFAULT_STATE, sabineRT60, airOf, applyRoomPreset, getState } from '../src/state.js'
+import {
+  DEFAULT_STATE, sabineRT60, airOf, applyRoomPreset, getState,
+  applyLevel, setDoorOpen, LEVELS,
+} from '../src/state.js'
 import { MATERIALS } from '../src/audio/materials.js'
 import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
 import { BANDS } from '../src/audio/materials.js'
@@ -17,6 +20,7 @@ import { buildAcousticScene } from '../src/audio/geometry.js'
 import { simulate } from '../src/audio/simulation.js'
 import { buildIR, measureRT60 } from '../src/audio/ir.js'
 import { computeDirect, computeImagePaths, binauralTaps } from '../src/audio/physics.js'
+import { intersectMesh } from '../src/audio/mesh.js'
 import { directOcclusion, maekawa } from '../src/audio/occlusion.js'
 import { roomSurfaces } from '../src/state.js'
 
@@ -381,10 +385,137 @@ function testBinauralCues() {
   return { test: 'binaural', rows, ok }
 }
 
+/**
+ * Уровень: прямой звук через проём и через закрытую дверь.
+ * Закрытая дверь должна глушить заметно сильнее, а верх — сильнее низа.
+ */
+function testLevelDoor() {
+  applyLevel('twoRooms')
+  const measure = () => {
+    const state = getState()
+    const air = airOf(state.room)
+    const scene = buildAcousticScene(state)
+    const direct = computeDirect(state, scene, air)
+    const free = 1 / direct.dist
+    return [0, 2, 4, 6].map((i) => +(20 * Math.log10(direct.bands[i] / free)).toFixed(1))
+  }
+  setDoorOpen(true)
+  const open = measure()
+  setDoorOpen(false)
+  const closed = measure()
+  setDoorOpen(true)
+
+  const state = getState()
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const sim = simulate(scene,
+    [state.source.x, state.source.y, state.source.z],
+    [state.listener.x, state.listener.y, state.listener.z],
+    air.c, BANDS.map((f) => air.alphaAt(f)),
+    { rays: 512, irSeconds: 2, seed: 3, sampleRays: 0, minOrder: 1 })
+
+  const ok =
+    open[0] > closed[0] + 5 &&            // закрытая дверь глушит сильнее
+    open[3] > closed[3] + 10 &&           // на верху разница ещё больше
+    open[0] > open[3] + 8 &&              // через проём низ проходит лучше верха
+    closed[0] > closed[3] &&
+    sim.stats.avgBounces > 20
+  return {
+    test: 'level:дверь',
+    openDb: open, closedDb: closed,
+    avgBounces: sim.stats.avgBounces, ms: sim.stats.ms,
+    ok,
+  }
+}
+
+/** Уровень: за поворотом коридора звук приходит дифракцией, а не сквозь стену. */
+function testLevelCorner() {
+  applyLevel('corner')
+  const state = getState()
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+
+  const at = (x, z) => {
+    state.listener.x = x
+    state.listener.z = z
+    const direct = computeDirect(state, scene, air)
+    const free = 1 / direct.dist
+    return [0, 2, 4, 6].map((i) => +(20 * Math.log10(direct.bands[i] / free)).toFixed(1))
+  }
+  const behind = at(5.5, -0.9)
+  const visible = at(0.3, -3.5)
+  applyLevel(null)
+
+  const ok =
+    behind[0] > -12 && behind[0] < -2 &&      // низ огибает угол
+    behind[3] < behind[0] - 5 &&              // верх теряется сильнее
+    visible[0] > -1                            // по прямой — без потерь
+  return { test: 'level:поворот', behindDb: behind, visibleDb: visible, ok }
+}
+
+/** Сетка уровня: пересечения и BVH согласованы с перебором в лоб. */
+function testMeshIntersections() {
+  applyLevel('twoRooms')
+  const scene = buildAcousticScene(getState())
+  applyLevel(null)
+  const mesh = scene.mesh
+  const hit = { t: 0, nx: 0, ny: 0, nz: 0, surf: null, kind: '', id: 0 }
+  let checked = 0
+  let mismatches = 0
+  let rnd = 12345
+  const rand = () => ((rnd = (rnd * 1664525 + 1013904223) >>> 0) / 4294967296)
+
+  for (let i = 0; i < 400; i++) {
+    const o = [(rand() - 0.5) * 4, 0.3 + rand() * 2, (rand() - 0.5) * 6]
+    let d = [rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1]
+    const l = Math.hypot(d[0], d[1], d[2]) || 1
+    d = d.map((v) => v / l)
+
+    const t = intersectMesh(mesh, o[0], o[1], o[2], d[0], d[1], d[2], 1e9, hit)
+    // перебор всех треугольников
+    let brute = Infinity
+    for (let tri = 0; tri < mesh.count; tri++) {
+      const bt = bruteTriangle(mesh.tris, tri * 9, o, d)
+      if (bt > 1e-4 && bt < brute) brute = bt
+    }
+    checked++
+    if (Math.abs((t < 0 ? Infinity : t) - brute) > 1e-3) mismatches++
+  }
+  return { test: 'mesh', checked, mismatches, triangles: mesh.count, ok: mismatches === 0 }
+}
+
+function bruteTriangle(tris, o, orig, dir) {
+  const ax = tris[o], ay = tris[o + 1], az = tris[o + 2]
+  const e1 = [tris[o + 3] - ax, tris[o + 4] - ay, tris[o + 5] - az]
+  const e2 = [tris[o + 6] - ax, tris[o + 7] - ay, tris[o + 8] - az]
+  const p = [
+    dir[1] * e2[2] - dir[2] * e2[1],
+    dir[2] * e2[0] - dir[0] * e2[2],
+    dir[0] * e2[1] - dir[1] * e2[0],
+  ]
+  const det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2]
+  if (Math.abs(det) < 1e-9) return -1
+  const inv = 1 / det
+  const tv = [orig[0] - ax, orig[1] - ay, orig[2] - az]
+  const u = (tv[0] * p[0] + tv[1] * p[1] + tv[2] * p[2]) * inv
+  if (u < -1e-6 || u > 1 + 1e-6) return -1
+  const q = [
+    tv[1] * e1[2] - tv[2] * e1[1],
+    tv[2] * e1[0] - tv[0] * e1[2],
+    tv[0] * e1[1] - tv[1] * e1[0],
+  ]
+  const v = (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]) * inv
+  if (v < -1e-6 || u + v > 1 + 1e-6) return -1
+  return (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv
+}
+
 /* ------------------------------------------------------------------ */
 
 const results = [
   testBinauralCues(),
+  testMeshIntersections(),
+  testLevelDoor(),
+  testLevelCorner(),
   testFieldCalibration(6, 8, 3, 'plaster', 2),
   testFieldCalibration(6, 8, 3, 'carpet', 2),
   testFieldCalibration(12, 16, 6, 'plaster', 4),

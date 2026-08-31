@@ -39,6 +39,7 @@ app.whenReady().then(async () => {
         const c = window.D3.addObject('cylinder')
         window.D3.select(c.id)
         window.D3.set('audio.enabled', true)
+        setTimeout(() => window.D3.mute(), 300)   // тесты не должны звучать в колонки
       }
       return {
         hasD3: !!window.D3,

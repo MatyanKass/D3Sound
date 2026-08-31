@@ -5,6 +5,7 @@ import { Objects } from './scene/objects.js'
 import { SourceActor, ListenerActor, LinkLine, SelectionRing } from './scene/actors.js'
 import { Rays } from './scene/rays.js'
 import { createController } from './scene/controller.js'
+import { LevelView } from './scene/levelView.js'
 import { buildPanel } from './ui/panel.js'
 import { refreshAll } from './ui/controls.js'
 import { createHUD } from './ui/hud.js'
@@ -14,13 +15,14 @@ import { TRACKS, trackById } from './audio/tracks.js'
 import { buildAcousticScene } from './audio/geometry.js'
 import { simulate } from './audio/simulation.js'
 import { BANDS } from './audio/materials.js'
-import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex, airOf } from './state.js'
+import { getState, set, patch, subscribe, hasLocal, loadLocal, addObject, removeObject, objectIndex, airOf, levelBounds } from './state.js'
 
 const canvas = document.getElementById('viewport')
 const view = createViewport(canvas)
 const state = () => getState()
 
 const room = new Room(view.scene)
+const levelView = new LevelView(view.scene)
 const objects = new Objects(view.scene)
 const source = new SourceActor(view.scene)
 const listener = new ListenerActor(view.scene)
@@ -45,6 +47,9 @@ const audio = createEngine()
 /* ------------------------------------------------------------------ */
 
 function applyRoom() {
+  const lvl = !!state().level.id
+  levelView.update(state())
+  room.group.visible = !lvl
   room.update(state())
   view.applyLights(state().visual.light, state().room, state().visual.shadows)
   view.applyFog(state().visual.fog, new THREE.Color(state().visual.background), state().room)
@@ -101,6 +106,13 @@ subscribe((path) => {
   if (path === 'objects') { objects.sync(state()); syncSelection(); audio.invalidateGeometry(); controller.invalidate(); panel?.rebuildObjects(); return }
   if (path.startsWith('objects.')) { objects.sync(state()); syncSelection(); audio.invalidateGeometry(); controller.invalidate(); return }
   if (path === 'movement.mode') { controller.setMode(state().movement.mode); return }
+  if (path.startsWith('level.')) {
+    applyRoom(); objects.sync(state()); applyActors()
+    audio.invalidateGeometry(); controller.invalidate()
+    if (panel) panel.rebuildObjects()
+    api.fitScene()
+    return
+  }
   if (path.startsWith('room.')) { applyRoom(); applyActors(); audio.invalidateGeometry(); controller.invalidate(); return }
   if (path.startsWith('visual.')) { applyVisual(); applyActors(); objects.sync(state()); return }
   if (path.startsWith('source.') || path.startsWith('listener.')) { applyActors(); return }
@@ -213,9 +225,20 @@ view.transform.addEventListener('objectChange', () => {
 /*  API для панели                                                     */
 /* ------------------------------------------------------------------ */
 
+function viewRoom() {
+  const st = state()
+  const b = st.level.id ? levelBounds(st.level.id) : null
+  if (!b) return st.room
+  return {
+    width: b.max[0] - b.min[0],
+    depth: b.max[2] - b.min[2],
+    height: b.max[1] - b.min[1],
+  }
+}
+
 const api = {
-  setView: (v) => view.frameRoom(state().room, v),
-  fitScene: () => view.frameRoom(state().room, 'iso'),
+  setView: (v) => view.frameRoom(viewRoom(), v),
+  fitScene: () => view.frameRoom(viewRoom(), 'iso'),
   selectObject: (id) => selectTarget(id ? 'object' : null, id),
   getSelectedId: () => (selected && selected.kind === 'object' ? selected.id : null),
   dropToFloor: (id) => {
@@ -372,7 +395,7 @@ view.onFrame((dt, t) => {
 })
 
 // удобно для отладки из консоли
-window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, air: () => airOf(getState().room), fireImpulse: () => api.fireImpulse(), playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps, computeDirect,
+window.D3 = { state: getState, set, patch, addObject, removeObject, select: (id) => api.selectObject(id), view, room, objects, source, listener, audio, controller, mute: () => audio.setOutput(false), unmute: () => audio.setOutput(true), air: () => airOf(getState().room), fireImpulse: () => api.fireImpulse(), playTrack: (id) => api.playTrack(id), setMoveMode: (m) => api.setMoveMode(m), selfTest, computeImagePaths, binauralTaps, computeDirect,
   simulate: (n) => {
     const st = getState()
     const sc = buildAcousticScene(st)

@@ -3,6 +3,7 @@ import {
   pressureFromAltitude, altitudeFromPressure, applyRoomPreset, materialGroups,
   getState, get, set, patch, addObject, removeObject, duplicateObject, clearObjects, objectIndex,
   saveLocal, loadLocal, resetState, exportJSON, importJSON, sabineRT60,
+  LEVELS, buildLevel, applyLevel, setDoorOpen,
 } from '../state.js'
 import { folder, slider, select, toggle, color, text, buttons, note, el, refreshAll, group, disposeGroup } from './controls.js'
 import { SIGNALS } from '../audio/signals.js'
@@ -47,8 +48,36 @@ export function buildPanel(root, api) {
   root.innerHTML = ''
   group(null)
 
+  /* ------------------------- уровень ------------------------- */
+  const lvl = folder(root, 'Помещение', '🗺️', true)
+  const lvlNote = note(lvl, '')
+  const renderLevelNote = () => {
+    const id = get('level.id')
+    const lv = id ? buildLevel(id) : null
+    lvlNote.innerHTML = lv
+      ? '<b>' + lv.label + '</b><br>' + lv.description
+      : 'Комната-коробка: габариты и материалы задаются вручную ниже. '
+        + 'Уровни — произвольная геометрия со стенами, проёмами и дверями.'
+  }
+  select(lvl, {
+    label: 'Тип', path: 'level.id',
+    options: { '': 'Комната (коробка)', ...Object.fromEntries(Object.entries(LEVELS).map(([k, v]) => [k, v.label])) },
+    onChange: (id) => {
+      api.selectObject(null)
+      applyLevel(id || null)
+      renderLevelNote()
+      api.fitScene()
+      refreshAll()
+    },
+  })
+  toggle(lvl, {
+    label: 'Дверь открыта', path: 'level.doorOpen',
+    onChange: (open) => { setDoorOpen(open); refreshAll() },
+  })
+  renderLevelNote()
+
   /* ------------------------- комната ------------------------- */
-  const room = folder(root, 'Комната', '🏠', true)
+  const room = folder(root, 'Комната-коробка', '🏠', false)
 
   const presetNote = note(room, '')
   const renderPresetNote = () => {

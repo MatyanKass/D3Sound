@@ -7,6 +7,8 @@
  * параллелепипед (куб, панель, конус), сфера, цилиндр.
  */
 import { MATERIALS, BAND_COUNT } from './materials.js'
+import { buildMesh, intersectMesh, meshBlocked, meshCrossings } from './mesh.js'
+import { buildLevel } from '../scene/level.js'
 
 const EPS = 1e-4
 const DEG = Math.PI / 180
@@ -23,6 +25,17 @@ export function buildAcousticScene(state) {
     if (o.visible === false) continue
     objects.push(prepareObject(o))
   }
+
+  // уровень задан сеткой — коробка комнаты тогда не нужна
+  const levelId = state.level && state.level.id
+  if (levelId) {
+    const lv = buildLevel(levelId)
+    if (lv) {
+      const mesh = meshCache(lv)
+      return { bands: BAND_COUNT, room: null, mesh, portals: lv.portals, objects }
+    }
+  }
+
   return {
     bands: BAND_COUNT,
     room: {
@@ -34,8 +47,20 @@ export function buildAcousticScene(state) {
         ceiling: surfaceOf(r.ceiling),
       },
     },
+    mesh: null,
+    portals: [],
     objects,
   }
+}
+
+const meshes = new Map()
+
+/** Сетка уровня строится один раз: геометрия не меняется. */
+function meshCache(level) {
+  if (!meshes.has(level.id)) {
+    meshes.set(level.id, buildMesh(level.triangles, level.matIdx, level.materials.map(surfaceOf)))
+  }
+  return meshes.get(level.id)
 }
 
 /** Поглощение, рассеяние и звукоизоляция материала по полосам. */
@@ -290,6 +315,23 @@ export function makeHit() {
  */
 export function intersectSceneFast(scene, ox, oy, oz, dx, dy, dz, hit) {
   const room = scene.room
+
+  // уровень: ближайший треугольник сетки
+  if (!room) {
+    if (intersectMesh(scene.mesh, ox, oy, oz, dx, dy, dz, 1e9, hit) < 0) return false
+    const objects = scene.objects
+    if (objects.length) {
+      const idx0 = 1 / (dx || 1e-12), idy0 = 1 / (dy || 1e-12), idz0 = 1 / (dz || 1e-12)
+      for (let i = 0; i < objects.length; i++) {
+        const obj = objects[i]
+        if (!hitsAabb(obj.aabb, ox, oy, oz, idx0, idy0, idz0, hit.t)) continue
+        const t = objectHitFast(obj, ox, oy, oz, dx, dy, dz, hit.t, hit)
+        if (t > 0) { hit.t = t; hit.kind = 'object'; hit.id = obj.id; hit.surf = obj.surf }
+      }
+    }
+    return true
+  }
+
   let best = Infinity
   let axis = -1
   let sign = 1
@@ -450,12 +492,13 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
 /** Видимость между точками, игнорируя один объект (его мы как раз огибаем). */
 export function occludedExcept(scene, a, b, exceptId) {
   const objects = scene.objects
-  if (!objects.length) return false
   const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
   const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
   if (dist < 1e-6) return false
   const inv = 1 / dist
   const ndx = dx * inv, ndy = dy * inv, ndz = dz * inv
+  if (scene.mesh && meshBlocked(scene.mesh, a[0], a[1], a[2], ndx, ndy, ndz, dist - 1e-3)) return true
+  if (!objects.length) return false
   const idx = 1 / (ndx || 1e-12), idy = 1 / (ndy || 1e-12), idz = 1 / (ndz || 1e-12)
   const limit = dist - 1e-3
   for (let i = 0; i < objects.length; i++) {
@@ -470,12 +513,13 @@ export function occludedExcept(scene, a, b, exceptId) {
 /** Быстрая проверка прямой видимости между точками (только объекты). */
 export function occludedFast(scene, ax, ay, az, bx, by, bz, hit) {
   const objects = scene.objects
-  if (!objects.length) return false
   const dx = bx - ax, dy = by - ay, dz = bz - az
   const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
   if (dist < 1e-6) return false
   const inv = 1 / dist
   const ndx = dx * inv, ndy = dy * inv, ndz = dz * inv
+  if (scene.mesh && meshBlocked(scene.mesh, ax, ay, az, ndx, ndy, ndz, dist - 1e-3)) return true
+  if (!objects.length) return false
   const idx = 1 / (ndx || 1e-12)
   const idy = 1 / (ndy || 1e-12)
   const idz = 1 / (ndz || 1e-12)
@@ -514,6 +558,26 @@ export function blockers(scene, a, b) {
     if (objectHitFast(obj, a[0], a[1], a[2], ndx, ndy, ndz, limit, sharedHit) > 0) out.push(obj)
   }
   return out
+}
+
+/** Перекрыт ли отрезок геометрией уровня (без учёта предметов). */
+export function meshBlocksSegment(scene, a, b) {
+  if (!scene.mesh) return false
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
+  const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (d < 1e-6) return false
+  const inv = 1 / d
+  return meshBlocked(scene.mesh, a[0], a[1], a[2], dx * inv, dy * inv, dz * inv, d - 1e-3)
+}
+
+/** Поверхности сетки, пересечённые отрезком (для звукоизоляции стен). */
+export function meshBlockers(scene, a, b) {
+  if (!scene.mesh) return []
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2]
+  const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (d < 1e-6) return []
+  const inv = 1 / d
+  return meshCrossings(scene.mesh, a[0], a[1], a[2], dx * inv, dy * inv, dz * inv, d - 1e-3, [])
 }
 
 /** Отражение направления: зеркальное с примесью рассеяния (Ламберт). */

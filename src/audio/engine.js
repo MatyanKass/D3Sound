@@ -232,14 +232,15 @@ export function createEngine() {
 
   function simulationParams(state) {
     const au = state.audio
+    // на уровне зеркальных источников нет (коробки нет) — симуляция считает всё,
+    // включая ранние отражения, поэтому и бины берём мельче
+    const onLevel = !!(state.level && state.level.id)
     return {
       rays: Math.max(96, Math.round(au.rayCount * rayScale)),
       irSeconds: au.irSeconds,
       receiver: au.receiver,
-      binMs: au.binMs || 4,
-      // зеркальные источники уже дают порядки 1…order — начинаем со следующего,
-      // иначе одна и та же энергия попадёт в звук дважды
-      minOrder: au.reflections ? (au.order || 1) + 1 : 1,
+      binMs: onLevel ? Math.min(au.binMs || 4, 3) : (au.binMs || 4),
+      minOrder: onLevel ? 1 : (au.reflections ? (au.order || 1) + 1 : 1),
       sampleRays: state.visual.rayPaths ? 24 : 0,
       seed: ++simId,
     }
@@ -368,7 +369,8 @@ export function createEngine() {
     /* --- прямой путь и зеркальные отражения --- */
     const direct = computeDirect(state, scene, air)
     const paths = [direct]
-    if (au.reflections) {
+    const onLevel = !!(state.level && state.level.id)
+    if (au.reflections && !onLevel) {
       lastImagePaths = computeImagePaths(state, scene, air, au.order || 1)
       for (const p of lastImagePaths) paths.push(p)
     } else {
@@ -505,6 +507,19 @@ export function createEngine() {
 
   function stop() {
     if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
+  }
+
+  /**
+   * Отключить вывод на звуковую карту, не трогая граф: анализатор и метрики
+   * продолжают работать. Нужно для автотестов, чтобы они не орали в колонки.
+   */
+  function setOutput(on) {
+    if (!ctx || !limiter) return false
+    try {
+      if (on) limiter.connect(ctx.destination)
+      else limiter.disconnect(ctx.destination)
+    } catch { /* уже в нужном состоянии */ }
+    return true
   }
 
   return {

@@ -6,10 +6,12 @@
 import { MATERIALS, BANDS, BAND_COUNT, materialGroups } from './audio/materials.js'
 import { createAirModel, AIR_PRESETS, pressureFromAltitude, altitudeFromPressure } from './audio/air.js'
 import { ROOM_PRESETS, presetObjects } from './scene/presets.js'
+import { LEVELS, buildLevel, levelObjects, levelBounds } from './scene/level.js'
 
 export { MATERIALS, BANDS, BAND_COUNT, materialGroups }
 export { AIR_PRESETS, pressureFromAltitude, altitudeFromPressure }
 export { ROOM_PRESETS, presetObjects }
+export { LEVELS, buildLevel, levelObjects, levelBounds }
 
 export const LIGHT_PRESETS = {
   studio: 'Студийный',
@@ -50,6 +52,10 @@ export const DEFAULT_STATE = {
     showCone: true,
   },
   objects: presetObjects('gaming'),
+  level: {
+    id: null,          // null — обычная комната-коробка, иначе уровень из level.js
+    doorOpen: true,
+  },
   visual: {
     grid: true,
     rays: true,
@@ -211,6 +217,34 @@ export function applyRoomPreset(key, { withFurniture = true } = {}) {
   state.listener.y = Math.min(state.listener.y, p.height - 0.3)
   notify('*', state)
   return true
+}
+
+/** Загрузить уровень (или вернуться к комнате-коробке при id = null). */
+export function applyLevel(id) {
+  if (id && !LEVELS[id]) return false
+  state.level.id = id || null
+  if (!id) {
+    notify('*', state)
+    return true
+  }
+  const lv = buildLevel(id)
+  state.objects = levelObjects(id, { doorOpen: state.level.doorOpen })
+  if (lv.spawn) {
+    Object.assign(state.listener, lv.spawn.listener)
+    Object.assign(state.source, lv.spawn.source)
+  }
+  state.room.height = lv.height || state.room.height
+  notify('*', state)
+  return true
+}
+
+/** Открыть или закрыть дверь уровня. */
+export function setDoorOpen(open) {
+  state.level.doorOpen = !!open
+  if (state.level.id) {
+    state.objects = levelObjects(state.level.id, { doorOpen: state.level.doorOpen })
+    notify('objects', state.objects)
+  }
 }
 
 /* ---------------- сохранение ---------------- */

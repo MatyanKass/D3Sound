@@ -10,7 +10,7 @@
  * Низкие частоты огибают преграду легко, высокие — почти нет. Поэтому за стеной
  * остаётся глухой бубнёж, а не тихая копия исходного звука.
  */
-import { blockers, occludedExcept } from './geometry.js'
+import { blockers, occludedExcept, meshBlockers, meshBlocksSegment } from './geometry.js'
 import { BANDS, BAND_COUNT } from './materials.js'
 
 const MAX_DIFFRACTION_DB = 25
@@ -34,7 +34,8 @@ export function maekawa(delta, freq, c) {
 export function directOcclusion(scene, S, L, c) {
   const gain = new Float64Array(BAND_COUNT).fill(1)
   const list = scene.objects.length ? blockers(scene, S, L) : []
-  if (!list.length) return { gain, extraDelay: 0, blocked: false, detours: 0, attenuationDb: 0 }
+  const walls = meshBlockers(scene, S, L)
+  if (!list.length && !walls.length) return { gain, extraDelay: 0, blocked: false, detours: 0, attenuationDb: 0 }
 
   // --- сквозь преграду
   const through = new Float64Array(BAND_COUNT).fill(1)
@@ -43,17 +44,31 @@ export function directOcclusion(scene, S, L, c) {
       through[b] *= Math.pow(10, -obj.surf.transmission[b] / 20)
     }
   }
-
-  // --- в обход: несколько кратчайших свободных путей вокруг преграды
-  const direct = dist(S, L)
-  const deltas = findDetours(scene, S, L, list, direct)
-  const around = new Float64Array(BAND_COUNT)
-  for (const delta of deltas) {
+  for (const surf of walls) {
     for (let b = 0; b < BAND_COUNT; b++) {
-      const a = Math.pow(10, -maekawa(delta, BANDS[b], c) / 20)
-      around[b] = Math.sqrt(around[b] * around[b] + a * a)   // складываем по энергии
+      through[b] *= Math.pow(10, -surf.transmission[b] / 20)
     }
   }
+
+  // --- в обход: вокруг предметов и через проёмы уровня
+  const direct = dist(S, L)
+  const paths = findDetours(scene, S, L, list, direct).map((delta) => ({ delta, objects: null }))
+  if (walls.length) paths.push(...portalPaths(scene, S, L, direct))
+  paths.sort((x, y) => x.delta - y.delta)
+  paths.length = Math.min(paths.length, 6)
+
+  const around = new Float64Array(BAND_COUNT)
+  for (const path of paths) {
+    for (let b = 0; b < BAND_COUNT; b++) {
+      let a = Math.pow(10, -maekawa(path.delta, BANDS[b], c) / 20)
+      // путь через проём может быть перекрыт створкой — тогда сквозь неё
+      if (path.objects) {
+        for (const obj of path.objects) a *= Math.pow(10, -obj.surf.transmission[b] / 20)
+      }
+      around[b] = Math.sqrt(around[b] * around[b] + a * a)
+    }
+  }
+  const deltas = paths.map((p) => p.delta)
 
   let sumDb = 0
   for (let b = 0; b < BAND_COUNT; b++) {
@@ -106,6 +121,41 @@ function findDetours(scene, S, L, list, direct) {
   }
   deltas.sort((x, y) => x - y)
   return deltas.slice(0, 4)
+}
+
+/**
+ * Пути через проёмы уровня: дверь, арка, поворот коридора.
+ * Стена такой путь закрывает совсем, а вот створка в проёме — нет: звук идёт
+ * через неё с потерей на звукоизоляцию. Поэтому предметы на пути не отбраковывают
+ * кандидата, а добавляются к его затуханию.
+ */
+function portalPaths(scene, S, L, direct) {
+  const out = []
+  const portals = scene.portals || []
+  for (const p of portals) {
+    const u = p.along === 'x' ? [1, 0, 0] : [0, 0, 1]
+    const inset = 0.9
+    for (const [su, sv] of [[0, 0], [-inset, 0], [inset, 0], [0, inset], [0, -inset], [-inset, inset], [inset, inset]]) {
+      const q = [
+        p.center[0] + u[0] * p.halfW * su,
+        p.center[1] + p.halfH * sv,
+        p.center[2] + u[2] * p.halfW * su,
+      ]
+      // сквозь стену пути нет — это уже не проём
+      if (meshBlocksSegment(scene, S, q) || meshBlocksSegment(scene, q, L)) continue
+      const d = dist(S, q) + dist(q, L) - direct
+      if (d <= 0) continue
+      const objs = [...blockers(scene, S, q), ...blockers(scene, q, L)]
+      out.push({ delta: d, objects: objs.length ? dedupe(objs) : null })
+    }
+  }
+  return out
+}
+
+function dedupe(list) {
+  const out = []
+  for (const o of list) if (!out.includes(o)) out.push(o)
+  return out
 }
 
 function bypassPoints(obj) {

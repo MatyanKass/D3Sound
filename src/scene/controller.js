@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { buildAcousticScene } from '../audio/geometry.js'
+import { meshBlocked } from '../audio/mesh.js'
 
 const DEG = Math.PI / 180
 
@@ -66,15 +67,37 @@ export function createController(view, api) {
   }
 
   /** Не пускаем сквозь стены и объекты: комната — клэмп, объекты — выталкивание. */
-  function resolve(pos, radius) {
-    const r = state().room
-    const margin = radius
-    pos.x = clamp(pos.x, -r.width / 2 + margin, r.width / 2 - margin)
-    pos.z = clamp(pos.z, -r.depth / 2 + margin, r.depth / 2 - margin)
-    pos.y = clamp(pos.y, 0.25, r.height - 0.15)
+  function resolve(pos, radius, from) {
+    const scene = ensureCollision()
+    if (scene.mesh) {
+      // геометрия уровня: движение проверяем по осям, чтобы скользить вдоль стен
+      if (from && state().movement.collide) {
+        const axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        const target = [pos.x, pos.y, pos.z]
+        const cur = [from.x, from.y, from.z]
+        for (let a = 0; a < 3; a++) {
+          const delta = target[a] - cur[a]
+          if (Math.abs(delta) < 1e-5) continue
+          const dir = axes[a].map((v) => v * Math.sign(delta))
+          const len = Math.abs(delta) + radius
+          if (meshBlocked(scene.mesh, cur[0], cur[1], cur[2], dir[0], dir[1], dir[2], len)) {
+            target[a] = cur[a]
+          } else {
+            cur[a] = target[a]
+          }
+        }
+        pos.set(target[0], target[1], target[2])
+      }
+    } else {
+      const r = state().room
+      const margin = radius
+      pos.x = clamp(pos.x, -r.width / 2 + margin, r.width / 2 - margin)
+      pos.z = clamp(pos.z, -r.depth / 2 + margin, r.depth / 2 - margin)
+      pos.y = clamp(pos.y, 0.25, r.height - 0.15)
+    }
     if (!state().movement.collide) return pos
 
-    for (const obj of ensureCollision().objects) {
+    for (const obj of scene.objects) {
       if (obj.shape === 'sphere') {
         const dx = pos.x - obj.center[0], dy = pos.y - obj.center[1], dz = pos.z - obj.center[2]
         const d = Math.hypot(dx, dy, dz)
@@ -183,7 +206,7 @@ export function createController(view, api) {
     pos.addScaledVector(velocity, dt)
     if (mode === 'walk') pos.y = m.eyeHeight
 
-    resolve(pos, 0.28)
+    resolve(pos, 0.28, { x: l.x, y: l.y, z: l.z })
 
     const moved = Math.hypot(pos.x - l.x, pos.y - l.y, pos.z - l.z)
     if (moved > 1e-5) {
