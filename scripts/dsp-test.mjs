@@ -24,6 +24,7 @@ import * as physics from '../src/audio/physics.js'
 import { intersectMesh, buildMesh, meshCrossings } from '../src/audio/mesh.js'
 import { intersectSceneFast, makeHit } from '../src/audio/geometry.js'
 import { directOcclusion, maekawa } from '../src/audio/occlusion.js'
+import { runSimJob, isStaleSimResult } from '../src/audio/sim-job.js'
 import { roomSurfaces } from '../src/state.js'
 
 const DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -798,6 +799,27 @@ function testDopplerAmount() {
 }
 
 /** JS-B9: «Воздух», «Направленность/поворот» и «Уровень отраж.» слышны. */
+// JS-B10: воркер и запасной путь дают один и тот же ответ (с energy),
+// бюджет учитывает и синтез ИХ, устаревший результат отбрасывается
+function testSimJob() {
+  const state = sceneState('gaming', true)
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const msg = runSimJob({
+    id: 5, scene,
+    S: [state.source.x, state.source.y, state.source.z],
+    L: [state.listener.x, state.listener.y, state.listener.z],
+    c: air.c, airDb: BANDS.map((f) => air.alphaAt(f)),
+    sim: { rays: 256, irSeconds: 1, seed: 7, sampleRays: 0, receiver: 0.5 },
+    ir: { sampleRate: FS, headSize: state.listener.headSize, c: air.c, yaw: 0, pitch: 0, maxSeconds: 1, seed: 3 },
+    wantSamples: false,
+  })
+  const energyOk = msg.type === 'ir' && msg.id === 5 && Number.isFinite(msg.energy) && msg.energy > 0
+  const budgetOk = msg.stats.totalMs >= msg.stats.ms && msg.stats.irMs >= 0
+  const staleOk = isStaleSimResult({ id: 4 }, 5) && !isStaleSimResult({ id: 5 }, 5)
+  return { test: 'sim-job', energy: msg.energy, irMs: msg.stats.irMs, ok: energyOk && budgetOk && staleOk }
+}
+
 function testDeadControls() {
   const far = (tweak) => directTapAt(0, 0, (s) => {
     s.room = { ...s.room, width: 80, depth: 80 }
@@ -853,6 +875,7 @@ const results = [
   testSpatializerDopplerSwitch(),
   testDopplerAmount(),
   testDeadControls(),
+  testSimJob(),
   testBinauralCues(),
   testMeshIntersections(),
   testLevelDoor(),

@@ -19,8 +19,7 @@ import spatializerSrc from './worklets/spatializer.js?raw'
 import reverbSrc from './worklets/reverb.js?raw'
 import { computeDirect, computeImagePaths, binauralTaps, reverbSend, createDopplerShaper } from './physics.js'
 import { buildAcousticScene } from './geometry.js'
-import { simulate } from './simulation.js'
-import { buildIR } from './ir.js'
+import { runSimJob, isStaleSimResult } from './sim-job.js'
 import { BANDS } from './materials.js'
 import { airOf } from '../state.js'
 import { createSignalNode, decodeFile, impulseBuffer } from './signals.js'
@@ -225,6 +224,7 @@ export function createEngine() {
       scene = buildAcousticScene(state)
       sceneDirty = false
       lastSimPos = null          // геометрия сменилась — пересчитать поле
+      ++simId                    // расчёт по старой геометрии станет устаревшим
     }
     return scene
   }
@@ -303,13 +303,10 @@ export function createEngine() {
 
     // запасной путь: считаем на месте (кадр просядет, зато звук будет)
     try {
-      const sim = simulate(scene, S, L, air.c, airDb, params)
-      const ir = buildIR(sim, { ...irOpts, scale: 2 / params.receiver })
-      onSimResult({
-        type: 'ir', id: simId, left: ir.left, right: ir.right,
-        seconds: ir.seconds, peak: ir.peak, empty: ir.empty,
-        rt60: Array.from(sim.rt60), stats: sim.stats, samples: sim.samples,
-      })
+      onSimResult(runSimJob({
+        id: simId, scene, S, L, c: air.c, airDb,
+        sim: params, ir: irOpts, wantSamples: params.sampleRays > 0,
+      }))
     } catch (e) {
       console.error('[d3sound] симуляция не удалась:', e)
     }
@@ -321,12 +318,15 @@ export function createEngine() {
       if (msg && msg.type === 'error') console.error('[d3sound] симуляция:', msg.message)
       return
     }
+    // ИХ посчитана по геометрии, которая уже сменилась: не применяем, сразу пересчёт
+    if (isStaleSimResult(msg, simId)) { lastSimPos = null; lastSimAt = -1e9; return }
     rt60Bands = msg.rt60
     simStats = msg.stats
     // держим расчёт в бюджете: если прогон затянулся, следующий будет легче
-    if (msg.stats && msg.stats.ms > 0) {
+    const spentMs = msg.stats ? (msg.stats.totalMs || msg.stats.ms) : 0
+    if (spentMs > 0) {
       const target = 250
-      const desired = clamp(rayScale * (target / msg.stats.ms), 0.15, 1)
+      const desired = clamp(rayScale * (target / spentMs), 0.15, 1)
       rayScale += (desired - rayScale) * 0.5
     }
     if (msg.samples && msg.samples.length) raySamples = msg.samples
