@@ -32,7 +32,11 @@ function createWindow() {
 
   // Внешние ссылки — в системный браузер, а не в окно приложения.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    // наружу — только веб-ссылки, никаких file:, ms-*, javascript: и т. п.
+    try {
+      const { protocol } = new URL(url)
+      if (protocol === 'https:' || protocol === 'http:') shell.openExternal(url)
+    } catch { /* не URL */ }
     return { action: 'deny' }
   })
 

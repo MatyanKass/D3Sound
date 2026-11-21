@@ -99,7 +99,7 @@ class ReverbProcessor extends AudioWorkletProcessor {
     this.preLen += (this.tPreLen - this.preLen) * 0.2
     for (const l of this.lines) l.len += (l.tlen - l.len) * 0.05
 
-    const v = new Float32Array(N)
+    const v = this.v || (this.v = new Float32Array(N))   // без мусора в аудиопотоке
     const lines = this.lines
     const damp = this.damp
     const wet = this.wet
