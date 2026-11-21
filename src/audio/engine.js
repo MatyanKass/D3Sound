@@ -17,7 +17,7 @@
  */
 import spatializerSrc from './worklets/spatializer.js?raw'
 import reverbSrc from './worklets/reverb.js?raw'
-import { computeDirect, computeImagePaths, binauralTaps, reverbSend } from './physics.js'
+import { computeDirect, computeImagePaths, binauralTaps, reverbSend, createDopplerShaper } from './physics.js'
 import { buildAcousticScene } from './geometry.js'
 import { simulate } from './simulation.js'
 import { buildIR } from './ir.js'
@@ -45,7 +45,8 @@ export function createEngine() {
   let fileName = null
   let impulse = null
   let ready = false
-  let starting = false
+  let starting = null        // промис идущего запуска
+  let failed = false         // запуск провалился: не повторять каждый кадр
 
   // свёртка: два узла с кроссфейдом
   const conv = { a: null, b: null, gainA: null, gainB: null, active: 'a', seconds: 0, peak: 0, energy: 0 }
@@ -65,7 +66,7 @@ export function createEngine() {
   let rt60Bands = null
   let raySamples = []
 
-  const baselines = new Map()
+  const dopplerShaper = createDopplerShaper()
   let doppler = 0
   let lastDirectDelay = null
 
@@ -81,9 +82,22 @@ export function createEngine() {
   /*  запуск                                                             */
   /* ------------------------------------------------------------------ */
 
-  async function ensure(state) {
-    if (ready || starting) return ready
-    starting = true
+  /**
+   * Запуск движка. Параллельные вызовы ждут один и тот же запуск.
+   * После неудачи контекст закрывается, а повтор идёт только по действию
+   * пользователя (retry = true: трек, файл, хлопок, повторное включение) —
+   * не на каждом кадре.
+   */
+  function ensure(state, { retry = false } = {}) {
+    if (ready) return Promise.resolve(true)
+    if (starting) return starting
+    if (failed && !retry) return Promise.resolve(false)
+    failed = false
+    starting = start(state).finally(() => { starting = null })
+    return starting
+  }
+
+  async function start(state) {
     try {
       ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' })
       await addModuleFromSource(ctx, spatializerSrc)
@@ -141,8 +155,13 @@ export function createEngine() {
     } catch (e) {
       console.error('[d3sound] не удалось запустить движок:', e)
       metrics.state = 'ошибка: ' + e.message
-    } finally {
-      starting = false
+      failed = true
+      const dead = ctx
+      ctx = null
+      spat = fdn = srcBus = dry = wetFdn = master = limiter = analyser = null
+      conv.a = conv.b = conv.gainA = conv.gainB = null
+      signal = null
+      if (dead) { try { await dead.close() } catch { /* уже закрыт */ } }
     }
     return ready
   }
@@ -159,8 +178,7 @@ export function createEngine() {
   }
 
   async function loadFile(file, state) {
-    await ensure(state)
-    if (!ctx) return null
+    if (!(await ensure(state, { retry: true }))) return null
     fileBuffer = await decodeFile(ctx, file)
     fileName = file.name
     setSignal('file', state)
@@ -168,8 +186,7 @@ export function createEngine() {
   }
 
   async function loadTrack(track, state) {
-    await ensure(state)
-    if (!ctx) return null
+    if (!(await ensure(state, { retry: true }))) return null
     let buffer = trackCache.get(track.id)
     if (!buffer) {
       const res = await fetch(trackUrl(track.id))
@@ -184,7 +201,7 @@ export function createEngine() {
   }
 
   function fireImpulse(state) {
-    if (!ready || !ctx) { ensure(state); return false }
+    if (!ready || !ctx) { ensure(state, { retry: true }); return false }
     if (ctx.state === 'suspended') ctx.resume()
     if (!impulse) impulse = impulseBuffer(ctx)
     const src = ctx.createBufferSource()
@@ -258,7 +275,7 @@ export function createEngine() {
     if (!force && !moved && !due) return
     if (now - lastSimAt < 0.6) return
 
-    const airDb = BANDS.map((f) => air.alphaAt(f))
+    const airDb = BANDS.map((f) => (au.air === false ? 0 : air.alphaAt(f)))
     const params = simulationParams(state)
     const irOpts = {
       sampleRate: ctx.sampleRate,
@@ -352,6 +369,7 @@ export function createEngine() {
     ensureScene(state)
 
     if (!au.enabled) {
+      failed = false              // выключили — следующее включение попробует снова
       if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
       metrics.state = ready ? 'выключен' : 'выкл'
       metrics.paths = 0
@@ -378,7 +396,7 @@ export function createEngine() {
     }
 
     let taps = binauralTaps(paths, state, air)
-    applyDoppler(taps, au, dt)
+    dopplerShaper.apply(taps, au, dt)
     if (taps.length > MAX_TAPS) {
       const head = taps[0]
       taps = [head, ...taps.slice(1).sort((a, b) => b.energy - a.energy).slice(0, MAX_TAPS - 1)]
@@ -387,7 +405,7 @@ export function createEngine() {
     const useConvolution = au.reverbMode !== 'fdn' && au.reverb
     spat.port.postMessage({
       type: 'taps',
-      taps: taps.map((t) => ({ dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, notch: t.notch, notchDb: t.notchDb })),
+      taps: taps.map((t) => ({ id: t.id, direct: t.direct, dl: t.dl, dr: t.dr, gl: t.gl, gr: t.gr, notch: t.notch, notchDb: t.notchDb })),
       send: !useConvolution && au.reverb ? reverbSend(state).level * au.reverbMix : 0,
       doppler: !!au.doppler,
     })
@@ -417,7 +435,7 @@ export function createEngine() {
     for (const p of lastImagePaths) {
       let e = 0
       for (let b = 0; b < p.bands.length; b++) e += p.bands[b] * p.bands[b]
-      eEarly += (e / p.bands.length) * (au.reflectionGain || 1) * (au.reflectionGain || 1)
+      eEarly += e / p.bands.length            // «Уровень отраж.» уже учтён в полосах
     }
     const eField = useConvolution
       ? conv.energy * au.reverbMix * au.reverbMix
@@ -486,25 +504,6 @@ export function createEngine() {
     })
   }
 
-  function applyDoppler(taps, au, dt) {
-    if (!au.doppler) { baselines.clear(); return }
-    const amount = au.dopplerAmount ?? 1
-    if (amount === 1) return
-    const k = Math.min(1, dt / 0.35)
-    for (let i = 0; i < taps.length; i++) {
-      const t = taps[i]
-      if (t.order > 1) continue
-      const mid = (t.dl + t.dr) / 2
-      let base = baselines.get(i)
-      if (base === undefined || Math.abs(base - mid) > 0.25) base = mid
-      base += (mid - base) * k
-      baselines.set(i, base)
-      const shift = (mid - base) * (amount - 1)
-      t.dl = Math.max(0.00005, t.dl + shift)
-      t.dr = Math.max(0.00005, t.dr + shift)
-    }
-  }
-
   function stop() {
     if (master && ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.05)
   }
@@ -525,6 +524,7 @@ export function createEngine() {
   return {
     tick,
     stop,
+    setOutput,
     loadFile,
     loadTrack,
     fireImpulse,

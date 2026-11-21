@@ -13,13 +13,37 @@
  * на 500 Гц и 4 кГц): так в звук попадают и тень головы, и поглощение
  * материалов, и потери в воздухе — каждое со своей частотной зависимостью.
  *
+ * Пути приходят с устойчивым id: слот держится за путь, а не за индекс
+ * в списке; пропавший путь плавно затухает, скачок задержки идёт
+ * кроссфейдом, а не протяжкой головки (подробности — у констант ниже).
+ *
  * Файл без импортов: грузится как модуль AudioWorklet.
  */
 
 const MAX_TAPS = 64
+const MAX_SLOTS = MAX_TAPS * 2      // снятые пути ещё звучат, пока затухают
 const TWO_PI = Math.PI * 2
 const XOVER_LOW = 500
 const XOVER_HIGH = 4000
+
+/*
+ * Как меняется задержка пути.
+ *
+ * Плавное изменение задержки = доплер (головка чтения едет быстрее/медленнее).
+ * Скорость головки ограничена: она никогда не идёт назад (звук задом
+ * наперёд) и не уезжает в «бурундука». Скачок больше порога не тянется,
+ * а отрабатывается кроссфейдом двух головок: старая затухает на прежней
+ * задержке, новая нарастает уже на новой.
+ *
+ * «Доплер выкл»: скорость головки ограничена так, что сдвиг тона ниже
+ * порога слышимости (≈5 центов), а всё, что не успевает, — кроссфейдом.
+ * Задержка (время прихода, ITD) всё равно доходит до цели.
+ */
+const RATE_ON = 0.3                // макс. |dD/dn| с доплером (тон 0.7…1.3)
+const JUMP_ON_SEC = 0.010          // больше — кроссфейд
+const RATE_OFF = 0.003             // ≈5 центов
+const JUMP_OFF_SEC = 0.00025
+const XFADE_SEC = 0.012
 
 class SpatializerProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -29,17 +53,12 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     this.buf = new Float32Array(this.size)
     this.w = 0
 
-    this.taps = []
-    for (let i = 0; i < MAX_TAPS; i++) {
-      this.taps.push({
-        active: false,
-        dl: 64, dr: 64, tdl: 64, tdr: 64,
-        gl0: 0, gl1: 0, gl2: 0, tgl0: 0, tgl1: 0, tgl2: 0,
-        gr0: 0, gr1: 0, gr2: 0, tgr0: 0, tgr1: 0, tgr2: 0,
-        loL: 0, miL: 0, loR: 0, miR: 0,
-      })
-    }
-    this.count = 0
+    // слоты держат пути по их id: путь не «переезжает» на чужую задержку,
+    // когда соседний путь пропал или список пересортирован
+    this.slots = []
+    for (let i = 0; i < MAX_SLOTS; i++) this.slots.push(newSlot())
+    this.ids = new Map()
+    this.stamp = 0
 
     this.send = 0
     this.tsend = 0
@@ -55,52 +74,85 @@ class SpatializerProcessor extends AudioWorkletProcessor {
     this.kGain = 1 - Math.exp(-1 / (0.006 * this.fs))
     this.kDelayFast = 1 - Math.exp(-1 / (0.0015 * this.fs))
     this.kDelaySlow = 1 - Math.exp(-1 / (0.008 * this.fs))
-    this.kDelay = this.kDelaySlow
+    this.doppler = true
     this.kBlock = 0.25
+    this.xfStep = 1 / Math.max(1, XFADE_SEC * this.fs)
 
     this.running = true
     this.port.onmessage = (e) => this.onMessage(e.data)
   }
 
+  /** Свободный слот: не занят путём и уже затих; иначе — самый тихий снятый. */
+  allocSlot() {
+    let quiet = -1, quietGain = Infinity
+    for (let k = 0; k < MAX_SLOTS; k++) {
+      const s = this.slots[k]
+      if (s.assigned) continue
+      if (!s.active) return k
+      const g = gainSum(s)
+      if (g < quietGain) { quietGain = g; quiet = k }
+    }
+    return quiet
+  }
+
   onMessage(msg) {
     if (!msg) return
     if (msg.type === 'taps') {
-      const list = msg.taps
-      this.count = Math.min(MAX_TAPS, list.length)
-      for (let i = 0; i < this.count; i++) {
+      const list = msg.taps || []
+      const n = Math.min(MAX_TAPS, list.length)
+      const stamp = ++this.stamp
+      let hasDirect = false
+      for (let i = 0; i < n; i++) {
         const src = list[i]
-        const t = this.taps[i]
+        const id = src.id !== undefined ? src.id : '#' + i
+        let k = this.ids.get(id)
+        let fresh = false
+        if (k === undefined) {
+          k = this.allocSlot()
+          if (k < 0) continue
+          this.ids.set(id, k)
+          fresh = true
+        }
+        const t = this.slots[k]
+        t.seen = stamp
         t.tdl = clamp(src.dl * this.fs, 2, this.size - 8)
         t.tdr = clamp(src.dr * this.fs, 2, this.size - 8)
         t.tgl0 = src.gl[0]; t.tgl1 = src.gl[1]; t.tgl2 = src.gl[2]
         t.tgr0 = src.gr[0]; t.tgr1 = src.gr[1]; t.tgr2 = src.gr[2]
-        if (!t.active) {
+        t.direct = src.direct !== undefined ? !!src.direct : (src.id === undefined && i === 0)
+        if (fresh) {
+          t.id = id
+          t.assigned = true
+          t.active = true
           t.dl = t.tdl; t.dr = t.tdr
+          t.xfOn = false; t.xf = 0
           t.gl0 = t.gl1 = t.gl2 = 0
           t.gr0 = t.gr1 = t.gr2 = 0
-          t.active = true
+          t.loL = t.miL = t.loR = t.miR = 0
         }
-        if (i === 0) {
+        if (t.direct && !hasDirect) {
+          hasDirect = true
           if (src.notch) { this.notch.tf = src.notch; this.notch.tdb = src.notchDb }
           else this.notch.tdb = 0
         }
       }
-      for (let i = this.count; i < MAX_TAPS; i++) {
-        const t = this.taps[i]
+      if (!hasDirect) this.notch.tdb = 0
+      // пропавшие пути не обрываются: уводим в ноль и дозвучиваем
+      for (const t of this.slots) {
+        if (!t.assigned || t.seen === stamp) continue
+        this.ids.delete(t.id)
+        t.assigned = false
         t.tgl0 = t.tgl1 = t.tgl2 = 0
         t.tgr0 = t.tgr1 = t.tgr2 = 0
       }
       this.tsend = msg.send || 0
-      this.kDelay = msg.doppler === false ? this.kDelayFast : this.kDelaySlow
+      this.doppler = msg.doppler !== false
       return
     }
     if (msg.type === 'reset') {
       this.buf.fill(0)
-      for (const t of this.taps) {
-        t.loL = t.miL = t.loR = t.miR = 0
-        t.gl0 = t.gl1 = t.gl2 = t.gr0 = t.gr1 = t.gr2 = 0
-        t.active = false
-      }
+      this.ids.clear()
+      for (const t of this.slots) Object.assign(t, newSlot())
       return
     }
     if (msg.type === 'stop') this.running = false
@@ -119,17 +171,31 @@ class SpatializerProcessor extends AudioWorkletProcessor {
 
     const buf = this.buf
     const size = this.size
-    const taps = this.taps
-    const count = Math.max(1, this.count)
+    const slots = this.slots
 
     this.notch.f += (this.notch.tf - this.notch.f) * this.kBlock
     this.notch.db += (this.notch.tdb - this.notch.db) * this.kBlock
     peakingCoefs(this.biqCoef, this.notch.f, this.notch.db, 1.6, this.fs)
 
     const kG = this.kGain
-    const kD = this.kDelay
+    const kD = this.doppler ? this.kDelaySlow : this.kDelayFast
+    const maxRate = this.doppler ? RATE_ON : RATE_OFF
+    const jump = (this.doppler ? JUMP_ON_SEC : JUMP_OFF_SEC) * this.fs
+    const xfStep = this.xfStep
     const aLow = this.aLow
     const aHigh = this.aHigh
+
+    // скачки задержки — кроссфейдом (проверка раз в блок)
+    for (let i = 0; i < MAX_SLOTS; i++) {
+      const t = slots[i]
+      if (!t.active || t.xfOn) continue
+      if (Math.abs(t.tdl - t.dl) <= jump && Math.abs(t.tdr - t.dr) <= jump) continue
+      if (gainSum(t) < 1e-6) { t.dl = t.tdl; t.dr = t.tdr; continue }   // неслышно — просто переставить
+      t.odl = t.dl; t.odr = t.dr
+      t.dl = t.tdl; t.dr = t.tdr
+      t.xf = 0
+      t.xfOn = true
+    }
 
     for (let s = 0; s < n; s++) {
       let x = 0
@@ -139,8 +205,9 @@ class SpatializerProcessor extends AudioWorkletProcessor {
       let dirL = 0, dirR = 0
       let accL = 0, accR = 0
 
-      for (let i = 0; i < count; i++) {
-        const t = taps[i]
+      for (let i = 0; i < MAX_SLOTS; i++) {
+        const t = slots[i]
+        if (!t.active) continue
 
         t.gl0 += (t.tgl0 - t.gl0) * kG
         t.gl1 += (t.tgl1 - t.gl1) * kG
@@ -151,13 +218,28 @@ class SpatializerProcessor extends AudioWorkletProcessor {
 
         const sumG = t.gl0 + t.gl1 + t.gl2 + t.gr0 + t.gr1 + t.gr2
         const sumT = t.tgl0 + t.tgl1 + t.tgl2 + t.tgr0 + t.tgr1 + t.tgr2
-        if (sumG < 1e-7 && sumT < 1e-7) continue
+        if (sumG < 1e-7 && sumT < 1e-7) {
+          if (!t.assigned) { t.active = false; t.xfOn = false }   // снятый путь затих
+          continue
+        }
 
-        t.dl += (t.tdl - t.dl) * kD
-        t.dr += (t.tdr - t.dr) * kD
+        // головка чтения: сглаживание с ограничением скорости (никогда назад)
+        let st = (t.tdl - t.dl) * kD
+        t.dl += st > maxRate ? maxRate : st < -maxRate ? -maxRate : st
+        st = (t.tdr - t.dr) * kD
+        t.dr += st > maxRate ? maxRate : st < -maxRate ? -maxRate : st
+
+        let sl = readTap(buf, size, this.w, t.dl)
+        let sr = readTap(buf, size, this.w, t.dr)
+        if (t.xfOn) {
+          const a = t.xf
+          sl = sl * a + readTap(buf, size, this.w, t.odl) * (1 - a)
+          sr = sr * a + readTap(buf, size, this.w, t.odr) * (1 - a)
+          t.xf += xfStep
+          if (t.xf >= 1) { t.xf = 1; t.xfOn = false }
+        }
 
         // левое ухо: три полосы двумя однополюсниками
-        const sl = readTap(buf, size, this.w, t.dl)
         t.loL += aLow * (sl - t.loL)
         const restL = sl - t.loL
         t.miL += aHigh * (restL - t.miL)
@@ -165,14 +247,13 @@ class SpatializerProcessor extends AudioWorkletProcessor {
         const vL = t.gl0 * t.loL + t.gl1 * t.miL + t.gl2 * hiL
 
         // правое ухо
-        const sr = readTap(buf, size, this.w, t.dr)
         t.loR += aLow * (sr - t.loR)
         const restR = sr - t.loR
         t.miR += aHigh * (restR - t.miR)
         const hiR = restR - t.miR
         const vR = t.gr0 * t.loR + t.gr1 * t.miR + t.gr2 * hiR
 
-        if (i === 0) { dirL += vL; dirR += vR }
+        if (t.direct) { dirL += vL; dirR += vR }
         else { accL += vL; accR += vR }
       }
 
@@ -196,6 +277,21 @@ class SpatializerProcessor extends AudioWorkletProcessor {
 }
 
 /* ---------------- вспомогательные функции ---------------- */
+
+function newSlot() {
+  return {
+    id: null, assigned: false, active: false, direct: false, seen: 0,
+    dl: 64, dr: 64, tdl: 64, tdr: 64,
+    odl: 64, odr: 64, xf: 0, xfOn: false,
+    gl0: 0, gl1: 0, gl2: 0, tgl0: 0, tgl1: 0, tgl2: 0,
+    gr0: 0, gr1: 0, gr2: 0, tgr0: 0, tgr1: 0, tgr2: 0,
+    loL: 0, miL: 0, loR: 0, miR: 0,
+  }
+}
+
+function gainSum(t) {
+  return t.gl0 + t.gl1 + t.gl2 + t.gr0 + t.gr1 + t.gr2
+}
 
 /** Чтение из кольцевого буфера с дробной задержкой (Катмулл–Ром). */
 function readTap(buf, size, w, delay) {
