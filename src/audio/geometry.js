@@ -318,7 +318,10 @@ export function intersectSceneFast(scene, ox, oy, oz, dx, dy, dz, hit) {
 
   // уровень: ближайший треугольник сетки
   if (!room) {
-    if (intersectMesh(scene.mesh, ox, oy, oz, dx, dy, dz, 1e9, hit) < 0) return false
+    // промах по сетке ещё не значит «улетел»: за проёмом может стоять объект
+    // (стекло окна, мебель на открытой площадке) — объекты проверяем всегда
+    let any = intersectMesh(scene.mesh, ox, oy, oz, dx, dy, dz, 1e9, hit) >= 0
+    if (!any) hit.t = 1e9
     const objects = scene.objects
     if (objects.length) {
       const idx0 = 1 / (dx || 1e-12), idy0 = 1 / (dy || 1e-12), idz0 = 1 / (dz || 1e-12)
@@ -326,10 +329,10 @@ export function intersectSceneFast(scene, ox, oy, oz, dx, dy, dz, hit) {
         const obj = objects[i]
         if (!hitsAabb(obj.aabb, ox, oy, oz, idx0, idy0, idz0, hit.t)) continue
         const t = objectHitFast(obj, ox, oy, oz, dx, dy, dz, hit.t, hit)
-        if (t > 0) { hit.t = t; hit.kind = 'object'; hit.id = obj.id; hit.surf = obj.surf }
+        if (t > 0) { hit.t = t; hit.kind = 'object'; hit.id = obj.id; hit.surf = obj.surf; any = true }
       }
     }
-    return true
+    return any
   }
 
   let best = Infinity

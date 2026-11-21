@@ -154,6 +154,7 @@ const STACK_CROSS = new Int32Array(96)
  */
 export function intersectMesh(mesh, ox, oy, oz, dx, dy, dz, tMax, hit) {
   const { tris, matIdx, normals, nodeBounds, nodeMeta, surfaces } = mesh
+  if (!mesh.count) return -1
   const STACK = STACK_HIT
   const idx = 1 / (dx || 1e-12)
   const idy = 1 / (dy || 1e-12)
@@ -200,6 +201,7 @@ export function intersectMesh(mesh, ox, oy, oz, dx, dy, dz, tMax, hit) {
 /** Есть ли пересечение с сеткой ближе, чем limit. */
 export function meshBlocked(mesh, ox, oy, oz, dx, dy, dz, limit) {
   const { tris, nodeBounds, nodeMeta } = mesh
+  if (!mesh.count) return false
   const STACK = STACK_BLOCK
   const idx = 1 / (dx || 1e-12)
   const idy = 1 / (dy || 1e-12)
@@ -223,13 +225,27 @@ export function meshBlocked(mesh, ox, oy, oz, dx, dy, dz, limit) {
   return false
 }
 
-/** Материалы всех треугольников, пересечённых отрезком (для звукоизоляции). */
+/**
+ * Стены, пересечённые отрезком (для звукоизоляции): по одной записи
+ * поверхности на каждое пересечённое тело — две кирпичные стены дают два
+ * «кирпича», а две грани одной стены (вход и выход) — один.
+ *
+ * Тела отделяются по ориентации граней: у замкнутых тел (стены уровня —
+ * параллелепипеды с наружными нормалями) входная грань смотрит навстречу
+ * лучу. Для каждого материала проходим пересечения по порядку и считаем
+ * переходы «снаружи → внутрь»; на общей грани двух примыкающих тел
+ * (стена из нескольких кусков) вход обрабатывается раньше выхода, поэтому
+ * такая стена считается одной. Двойные попадания в диагональ квада
+ * (два треугольника одной грани в одной точке) схлопываются.
+ */
 export function meshCrossings(mesh, ox, oy, oz, dx, dy, dz, limit, out) {
-  const { tris, matIdx, nodeBounds, nodeMeta, surfaces } = mesh
+  const { tris, matIdx, normals, nodeBounds, nodeMeta, surfaces } = mesh
+  if (!mesh.count) return out
   const STACK = STACK_CROSS
   const idx = 1 / (dx || 1e-12)
   const idy = 1 / (dy || 1e-12)
   const idz = 1 / (dz || 1e-12)
+  const hits = []
   let sp = 0
   STACK[sp++] = 0
   while (sp > 0) {
@@ -239,15 +255,42 @@ export function meshCrossings(mesh, ox, oy, oz, dx, dy, dz, limit, out) {
     const cnt = nodeMeta[node * 2 + 1]
     if (cnt > 0) {
       for (let i = first; i < first + cnt; i++) {
-        if (triangleHit(tris, i * 9, ox, oy, oz, dx, dy, dz, limit) > 0) {
-          const s = surfaces[matIdx[i]]
-          if (!out.includes(s)) out.push(s)
+        const t = triangleHit(tris, i * 9, ox, oy, oz, dx, dy, dz, limit)
+        if (t > 0) {
+          const dot = normals[i * 3] * dx + normals[i * 3 + 1] * dy + normals[i * 3 + 2] * dz
+          hits.push({ t, mat: matIdx[i], enter: dot < 0 })
         }
       }
     } else {
       STACK[sp++] = node + 1
       STACK[sp++] = first
     }
+  }
+  if (!hits.length) return out
+
+  const EPS_T = 1e-4
+  // по материалу, по t; при равном t входы раньше выходов
+  hits.sort((a, b) => a.mat - b.mat || (Math.abs(a.t - b.t) < EPS_T ? (b.enter - a.enter) : a.t - b.t))
+  let i = 0
+  while (i < hits.length) {
+    const mat = hits[i].mat
+    let depth = 0
+    let walls = 0
+    let lastT = -1, lastEnter = null
+    for (; i < hits.length && hits[i].mat === mat; i++) {
+      const h = hits[i]
+      if (lastEnter === h.enter && Math.abs(h.t - lastT) < EPS_T) continue   // диагональ квада
+      lastT = h.t; lastEnter = h.enter
+      if (h.enter) {
+        if (depth === 0) walls++
+        depth++
+      } else if (depth > 0) {
+        depth--
+      } else {
+        walls++                 // отрезок начался внутри стены
+      }
+    }
+    for (let k = 0; k < walls; k++) out.push(surfaces[mat])
   }
   return out
 }
