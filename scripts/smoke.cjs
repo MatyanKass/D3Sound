@@ -64,7 +64,8 @@ app.whenReady().then(async () => {
     })()`)
     console.log('AUDIO', JSON.stringify(audio))
     const track = await win.webContents.executeJavaScript(`(async () => {
-      await window.D3.playTrack('acceleration')
+      // No built-in music in the open repo: check the simulation on the clap instead.
+      window.D3.fireImpulse()
       await new Promise(r => setTimeout(r, 1200))
       const m = window.D3.audio.metrics
       return { file: m.fileName, rays: m.rays, traceMs: m.traceMs, paths: m.paths, rt60: +m.rt60.toFixed(2), level: +m.level.toFixed(1) }

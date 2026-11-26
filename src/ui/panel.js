@@ -386,7 +386,7 @@ export function buildPanel(root, api) {
   ])
   note(aud, 'Хлопок — одиночный импульс: слышно и видно, что звук идёт до слушателя реальное время (в соборе это уже больше 100 мс).')
 
-  el('div', null, aud).innerHTML = '<p class="note" style="margin:4px 0 2px">Встроенные треки (Portal / Portal Stories: Mel):</p>'
+  if (TRACKS.length) el('div', null, aud).innerHTML = '<p class="note" style="margin:4px 0 2px">Встроенные треки:</p>'
   const trackGrid = el('div', 'btn-group btn-group--wrap', aud)
   const trackButtons = {}
   for (const t of TRACKS) {
