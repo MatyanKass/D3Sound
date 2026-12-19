@@ -1,5 +1,9 @@
 # D3Sound
 
+Spatial audio engine of the D3 family: honest room physics (the full path of sound from source
+to eardrum is computed, not tuned by ear), plus a desktop sandbox (Electron + Three.js, own DSP
+in AudioWorklet, energy-field simulation in a Worker). Russian documentation below.
+
 Движок пространственного звука с честной физикой помещения и десктопной
 песочницей к нему: комната, обстановка, источник, слушатель — и весь путь звука
 от излучения до барабанной перепонки, посчитанный, а не подобранный на слух.
