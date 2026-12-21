@@ -20,8 +20,11 @@ import { buildAcousticScene } from '../src/audio/geometry.js'
 import { simulate } from '../src/audio/simulation.js'
 import { buildIR, measureRT60 } from '../src/audio/ir.js'
 import { computeDirect, computeImagePaths, binauralTaps } from '../src/audio/physics.js'
-import { intersectMesh } from '../src/audio/mesh.js'
+import * as physics from '../src/audio/physics.js'
+import { intersectMesh, buildMesh, meshCrossings } from '../src/audio/mesh.js'
+import { intersectSceneFast, makeHit } from '../src/audio/geometry.js'
 import { directOcclusion, maekawa } from '../src/audio/occlusion.js'
+import { runSimJob, isStaleSimResult } from '../src/audio/sim-job.js'
 import { roomSurfaces } from '../src/state.js'
 
 const DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -365,8 +368,9 @@ function testBinauralCues() {
     const scene = buildAcousticScene(state)
     const t = binauralTaps([computeDirect(state, scene, air)], state, air)[0]
     const itdMs = (t.dl - t.dr) * 1000
-    const expected = (state.listener.headSize / air.c) *
-      (Math.min(Math.PI / 2, a) + Math.sin(Math.min(Math.PI / 2, a))) * 1000
+    // Вудворт по латеральному углу asin(|sin az|) — формула, независимая от кода
+    const lat = Math.asin(Math.abs(Math.sin(a)))
+    const expected = (state.listener.headSize / air.c) * (lat + Math.sin(lat)) * 1000
     const ildLow = 20 * Math.log10(t.gr[0] / t.gl[0])
     const ildMid = 20 * Math.log10(t.gr[1] / t.gl[1])
     const ildHigh = 20 * Math.log10(t.gr[2] / t.gl[2])
@@ -510,8 +514,368 @@ function bruteTriangle(tris, o, orig, dir) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  регрессии аудита 2026-11-21                                        */
+/* ------------------------------------------------------------------ */
+
+/** Прямой звук с заданного азимута/высоты (азимут: 0 — перед, + вправо). */
+function directTapAt(azDeg, elDeg = 0, tweak) {
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.objects = []
+  state.room = { ...state.room, width: 14, depth: 14, height: 6 }
+  state.listener = { ...state.listener, x: 0, y: 2, z: 0, yaw: 0, pitch: 0 }
+  const a = azDeg * Math.PI / 180, e = elDeg * Math.PI / 180
+  state.source = {
+    ...state.source,
+    x: Math.sin(a) * Math.cos(e) * 2, y: 2 + Math.sin(e) * 2, z: -Math.cos(a) * Math.cos(e) * 2,
+  }
+  if (tweak) tweak(state)
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const direct = computeDirect(state, scene, air)
+  return { tap: binauralTaps([direct], state, air)[0], direct, state, air }
+}
+
+/**
+ * JS-B1: ITD по латеральному углу. Источник сзади зеркален переднему
+ * (150° ≡ 30°), строго сзади ITD = 0, знак не скачет у оси.
+ */
+function testItdRear() {
+  const itd = (az, el = 0) => (directTapAt(az, el).tap.dl - directTapAt(az, el).tap.dr) * 1000
+  const rows = [0, 30, 90, 150, 170, 180, -150].map((az) => ({ az, itdMs: +itd(az).toFixed(4) }))
+  const at = (az) => rows.find((r) => r.az === az).itdMs
+  const elev = itd(90, 60)                       // латеральный угол asin(cos60°) = 30°
+  // и в синтезе ИХ: бин почти строго сзади должен давать почти нулевой ITD
+  const bins = 4
+  const energy = new Float64Array(7 * bins)
+  for (let b = 0; b < 7; b++) energy[b * bins + 1] = 1e-3
+  const dir = [0.05, 0, 1]
+  const l = Math.hypot(...dir)
+  const sim = {
+    energy, bins, binSec: 0.004,
+    dirX: Float64Array.from([0, dir[0], 0, 0]), dirY: new Float64Array(bins), dirZ: Float64Array.from([0, dir[2], 0, 0]),
+    binEnergy: Float64Array.from([0, l, 0, 0]),
+  }
+  const ir = buildIR(sim, { sampleRate: FS, headSize: 0.0875, c: 343, yaw: 0, pitch: 0, maxSeconds: 0.05, seed: 1, scale: 4 })
+  let bestLag = 0, best = -Infinity
+  for (let lag = -40; lag <= 40; lag++) {
+    let s = 0
+    for (let i = 60; i < ir.left.length - 60; i++) s += ir.left[i] * ir.right[i + lag]
+    if (s > best) { best = s; bestLag = lag }
+  }
+  const ok =
+    Math.abs(at(150) - at(30)) < 0.005 &&
+    Math.abs(at(180)) < 0.005 &&
+    at(170) > 0 && at(170) < at(30) &&
+    Math.abs(at(-150) + at(150)) < 0.005 &&
+    Math.abs(elev - at(30)) < 0.005 &&
+    Math.abs(bestLag) <= 4
+  return { test: 'itd:rear', rows, elev60az90Ms: +elev.toFixed(4), irRearLagSamples: bestLag, ok }
+}
+
+/**
+ * JS-B4: зеркальные источники коробки. Порядок 2 = 18 уникальных образов
+ * (12 «угловых» + 6 осевых), без дублей; все точки отражения — на стенах.
+ */
+function testImageSources() {
+  const state = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  state.objects = []
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const L = [state.listener.x, state.listener.y, state.listener.z]
+  const S = [state.source.x, state.source.y, state.source.z]
+  const p1 = computeImagePaths(state, scene, air, 1)
+  const all = computeImagePaths(state, scene, air, 2)
+  const p2 = all.filter((p) => p.order === 2)
+  const key = (p) => p.dir.map((v, i) => (L[i] + v * p.dist).toFixed(5)).join(',')
+  const unique = new Set(p2.map(key)).size
+  const hw = state.room.width / 2
+  const westEast = [2 * hw - (-2 * hw - S[0]), S[1], S[2]]
+  const dWE = Math.hypot(westEast[0] - L[0], westEast[1] - L[1], westEast[2] - L[2])
+  const axial = p2.some((p) => Math.abs(p.dist - dWE) < 1e-6)
+  const r = state.room, tol = 1e-6
+  const inside = (h) => h && Math.abs(h[0]) <= r.width / 2 + tol && Math.abs(h[2]) <= r.depth / 2 + tol &&
+    h[1] >= -tol && h[1] <= r.height + tol
+  const pointsOk = all.every((p) => inside(p.hit) && (!p.points || p.points.every(inside)))
+  return {
+    test: 'early:images', order1: p1.length, order2: p2.length, unique, axialWestEast: axial, pointsOk,
+    ok: p1.length === 6 && p2.length === 18 && unique === 18 && axial && pointsOk,
+  }
+}
+
+/** Коробка-стена из треугольников (наружные нормали, как в level.js). */
+function boxTris(out, x0, y0, z0, x1, y1, z1) {
+  const p = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
+  const q = (a, b, c, d) => out.push(...p[a], ...p[b], ...p[c], ...p[a], ...p[c], ...p[d])
+  q(0, 3, 2, 1); q(4, 5, 6, 7); q(0, 4, 7, 3); q(1, 2, 6, 5); q(0, 1, 5, 4); q(3, 7, 6, 2)
+}
+
+/**
+ * JS-B6: две разные стены одного материала глушат дважды; одна стена,
+ * собранная из двух примыкающих тел, — один раз.
+ */
+function testMeshTwoWalls() {
+  const brick = { key: 'brick', transmission: [40, 40, 40, 40, 40, 40, 40] }
+  const two = []
+  boxTris(two, -5, 0, 1, 5, 3, 1.12)
+  boxTris(two, -5, 0, 3, 5, 3, 3.12)
+  const m2 = buildMesh(new Float32Array(two), new Int32Array(two.length / 9).fill(0), [brick])
+  const crossedTwo = meshCrossings(m2, 0, 1.5, 0, 0, 0, 1, 5, []).length
+
+  const seam = []
+  boxTris(seam, -5, 0, 1, 0, 3, 1.12)
+  boxTris(seam, 0, 0, 1, 5, 3, 1.12)
+  const ms = buildMesh(new Float32Array(seam), new Int32Array(seam.length / 9).fill(0), [brick])
+  const o = [-0.05, 1.5, 0], e = [0.05, 1.5, 2.12]
+  const d = e.map((v, i) => v - o[i]); const len = Math.hypot(...d)
+  const crossedSeam = meshCrossings(ms, ...o, ...d.map((v) => v / len), len, []).length
+  return { test: 'mesh:walls', twoWalls: crossedTwo, seamWall: crossedSeam, ok: crossedTwo === 2 && crossedSeam === 1 }
+}
+
+/** JS-B5: на уровне луч в окно попадает в стекло (объект), а не «улетает». */
+function testLevelWindow() {
+  applyLevel('twoRooms')
+  const scene = buildAcousticScene(getState())
+  applyLevel(null)
+  const hit = makeHit()
+  const glass = intersectSceneFast(scene, 0, 1.55, 2, 0, 0, 1, hit)
+  const kind = glass ? hit.kind : null
+  const below = intersectSceneFast(scene, 0, 0.5, 2, 0, 0, 1, makeHit())
+  return { test: 'level:окно', windowHit: glass, kind, belowHit: below, ok: glass && kind === 'object' && below }
+}
+
+/* --- спатиализатор: идентичность путей, скачки задержки, снятие отводов --- */
+
+function spatRig() {
+  const Proc = loadProcessor('spatializer.js')
+  const p = new Proc()
+  const send = (taps, doppler = true) => p.port.onmessage({ data: { type: 'taps', taps, send: 0, doppler } })
+  return { p, send }
+}
+
+const tap = (id, delay, g, extra = {}) => ({ id, dl: delay, dr: delay, gl: [g, g, g], gr: [g, g, g], notch: 0, notchDb: 0, ...extra })
+
+/**
+ * Прогон по одному отсчёту: возвращает максимальный сдвиг головки чтения
+ * за отсчёт (|Δзадержки|) по всем слышимым слотам. 1.0 = головка стоит,
+ * > 1 — звук идёт задом наперёд. Мгновенная перестановка головки
+ * в начале кроссфейда (новая головка стартует с нулевым весом) не считается.
+ */
+function traceHeads(p, samples, input = () => Math.random() * 2 - 1, onSample) {
+  const io = { inputs: [[new Float32Array(1)]], outputs: [[new Float32Array(1), new Float32Array(1)], [new Float32Array(1)]] }
+  const slots = () => p.slots || p.taps
+  const gainOf = (s) => s.gl0 + s.gl1 + s.gl2 + s.gr0 + s.gr1 + s.gr2
+  let prev = slots().map((s) => ({ dl: s.dl, dr: s.dr, xf: !!s.xfOn, g: gainOf(s) }))
+  let maxStep = 0
+  for (let n = 0; n < samples; n++) {
+    io.inputs[0][0][0] = input(n)
+    p.process(io.inputs, io.outputs, {})
+    if (onSample) onSample(n, io.outputs[0][0][0], io.outputs[0][1][0])
+    const cur = slots().map((s) => ({ dl: s.dl, dr: s.dr, xf: !!s.xfOn, g: gainOf(s) }))
+    for (let k = 0; k < cur.length; k++) {
+      const a = prev[k], b = cur[k]
+      if (!a || a.g < 1e-6) continue
+      if (b.xf && !a.xf) continue
+      maxStep = Math.max(maxStep, Math.abs(b.dl - a.dl), Math.abs(b.dr - a.dr))
+    }
+    prev = cur
+  }
+  return maxStep
+}
+
+/**
+ * JS-B2: (а) скачок задержки 5 → 25 мс не даёт реверса; (б) снятый отвод
+ * затухает, а не обрывается; (в) путь держит свой слот, когда соседний пропал.
+ */
+function testSpatializerPaths() {
+  // (в) + (а)
+  const { p, send } = spatRig()
+  send([tap('direct', 0.005, 0.5, { direct: true }), tap('x', 0.010, 0.3), tap('y', 0.030, 0.3)])
+  traceHeads(p, FS * 0.1)
+  send([tap('direct', 0.005, 0.5, { direct: true }), tap('y', 0.030, 0.3)])
+  const stepReassign = traceHeads(p, FS * 0.1)
+  send([tap('direct', 0.025, 0.5, { direct: true }), tap('y', 0.010, 0.3)])
+  const stepJump = traceHeads(p, FS * 0.3)
+  const slots = p.slots || p.taps
+  const settled = slots.filter((s) => s.active && (s.tgl0 > 0 || s.tgr0 > 0)).map((s) => +(s.dl / FS * 1000).toFixed(3)).sort((a, b) => a - b)
+
+  // (б) снятие отвода: [a (тихий), b] → [a]
+  const r2 = spatRig()
+  r2.send([tap('a', 0.005, 0), tap('b', 0.010, 1)])
+  traceHeads(r2.p, FS * 0.2)
+  r2.send([tap('a', 0.005, 0)])
+  let eFirst = 0, eTail = 0
+  traceHeads(r2.p, FS * 0.15, undefined, (n, l) => {
+    if (n < 64) eFirst += l * l
+    if (n > FS * 0.1) eTail += l * l
+  })
+  const ok =
+    stepReassign < 0.5 && stepJump < 0.5 &&
+    settled.length === 2 && Math.abs(settled[0] - 10) < 0.05 && Math.abs(settled[1] - 25) < 0.05 &&
+    eFirst > 64 * 0.2 * (1 / 3) && eTail < 1e-6
+  return {
+    test: 'spatializer:paths',
+    maxHeadStepReassign: +stepReassign.toFixed(3), maxHeadStepJump: +stepJump.toFixed(3),
+    settledMs: settled, removedTapFirst64Energy: +eFirst.toFixed(3), removedTapTailEnergy: eTail,
+    ok,
+  }
+}
+
+/**
+ * JS-B3 (DSP): «Доплер выкл» — головка не ползёт со скоростью источника
+ * (тон не сдвигается), но задержка всё равно догоняет цель.
+ * «Доплер вкл» — скорость головки равна скорости изменения задержки.
+ */
+function testSpatializerDopplerSwitch() {
+  const rate = 0.02                     // 6.9 м/с
+  const run = (doppler) => {
+    const { p, send } = spatRig()
+    const frame = Math.round(FS / 60)
+    let maxStep = 0
+    let t = 0
+    let d0 = null, d1 = null
+    for (let f = 0; f < 60; f++) {
+      const delay = 0.010 + rate * t
+      send([tap('direct', delay, 0.5, { direct: true })], doppler)
+      maxStep = Math.max(maxStep, f > 5 ? traceHeads(p, frame) : (traceHeads(p, frame), 0))
+      t += frame / FS
+      const s = (p.slots || p.taps).find((x) => x.active)
+      if (f === 20) d0 = s.dl
+      if (f === 50) d1 = s.dl
+    }
+    const s = (p.slots || p.taps).find((x) => x.active)
+    const lagMs = ((0.010 + rate * (t - frame / FS)) * FS - s.dl) / FS * 1000
+    return { maxStep, avgRate: (d1 - d0) / (30 * frame), lagMs }
+  }
+  const on = run(true)
+  const off = run(false)
+  const ok =
+    Math.abs(on.avgRate - rate) < rate * 0.1 &&
+    off.maxStep < 0.005 && Math.abs(off.lagMs) < 1.5
+  return {
+    test: 'spatializer:doppler',
+    on: { avgRate: +on.avgRate.toFixed(4) },
+    off: { maxHeadStep: +off.maxStep.toFixed(4), lagMs: +off.lagMs.toFixed(3) },
+    ok,
+  }
+}
+
+/** JS-B3 (движок): «Доплер ×N» умножает скорость изменения задержки и при постоянной скорости. */
+function testDopplerAmount() {
+  if (typeof physics.createDopplerShaper !== 'function') {
+    return { test: 'doppler:amount', error: 'createDopplerShaper не экспортирован', ok: false }
+  }
+  const rate = 10 / 343
+  const dt = 1 / 60
+  const run = (amount, frames = 30, jumpAt = -1) => {
+    const shaper = physics.createDopplerShaper()
+    const out = []
+    let mid = 0.02
+    for (let f = 0; f < frames; f++) {
+      mid += rate * dt
+      if (f === jumpAt) mid += 0.1
+      const taps = [{ id: 'direct', dl: mid, dr: mid - 0.0003, order: 0 }]
+      shaper.apply(taps, { doppler: true, dopplerAmount: amount }, dt)
+      out.push(taps[0])
+    }
+    return out
+  }
+  const rateOf = (o, a, b) => ((o[b].dl - o[a].dl) / ((b - a) * dt))
+  const x1 = run(1), x3 = run(3), x0 = run(0)
+  const r1 = rateOf(x1, 2, 14), r3 = rateOf(x3, 2, 14), r0 = rateOf(x0, 2, 14)
+  const itdKept = x3.every((t) => Math.abs((t.dl - t.dr) - 0.0003) < 1e-9)
+  const j = run(3, 30, 20)
+  const jumpRendered = j[20].dl - j[19].dl
+  const ok =
+    Math.abs(r1 - rate) < 1e-6 &&
+    r3 > rate * 2.5 && r3 < rate * 3.05 &&
+    Math.abs(r0) < rate * 0.2 &&
+    itdKept &&
+    Math.abs(jumpRendered - (0.1 + rate * dt)) < 0.01
+  return {
+    test: 'doppler:amount', trueRate: +rate.toFixed(4),
+    rendered: { x0: +r0.toFixed(4), x1: +r1.toFixed(4), x3: +r3.toFixed(4) },
+    teleportJump: +jumpRendered.toFixed(4), itdKept, ok,
+  }
+}
+
+/** JS-B9: «Воздух», «Направленность/поворот» и «Уровень отраж.» слышны. */
+// JS-B10: воркер и запасной путь дают один и тот же ответ (с energy),
+// бюджет учитывает и синтез ИХ, устаревший результат отбрасывается
+function testSimJob() {
+  const state = sceneState('gaming', true)
+  const air = airOf(state.room)
+  const scene = buildAcousticScene(state)
+  const msg = runSimJob({
+    id: 5, scene,
+    S: [state.source.x, state.source.y, state.source.z],
+    L: [state.listener.x, state.listener.y, state.listener.z],
+    c: air.c, airDb: BANDS.map((f) => air.alphaAt(f)),
+    sim: { rays: 256, irSeconds: 1, seed: 7, sampleRays: 0, receiver: 0.5 },
+    ir: { sampleRate: FS, headSize: state.listener.headSize, c: air.c, yaw: 0, pitch: 0, maxSeconds: 1, seed: 3 },
+    wantSamples: false,
+  })
+  const energyOk = msg.type === 'ir' && msg.id === 5 && Number.isFinite(msg.energy) && msg.energy > 0
+  const budgetOk = msg.stats.totalMs >= msg.stats.ms && msg.stats.irMs >= 0
+  const staleOk = isStaleSimResult({ id: 4 }, 5) && !isStaleSimResult({ id: 5 }, 5)
+  return { test: 'sim-job', energy: msg.energy, irMs: msg.stats.irMs, ok: energyOk && budgetOk && staleOk }
+}
+
+function testDeadControls() {
+  const far = (tweak) => directTapAt(0, 0, (s) => {
+    s.room = { ...s.room, width: 80, depth: 80 }
+    s.source.z = -30
+    s.audio.occlusion = false
+    if (tweak) tweak(s)
+  }).direct.bands
+  const withAir = far()
+  const noAir = far((s) => { s.audio.air = false })
+  const airOn = withAir[6] / withAir[0]
+  const airOff = noAir[6] / noAir[0]
+
+  // источник перед слушателем; кардиоида смотрит на слушателя / от него
+  const facing = (yaw, dir = 'cardioid') => directTapAt(0, 0, (s) => {
+    s.source.directivity = dir
+    s.source.yaw = yaw
+  }).direct.bands
+  // источник в (0, y, -2), слушатель в начале: к слушателю — это +Z, т. е. yaw = 180
+  const toward = facing(180), away = facing(0), omni = facing(0, 'omni')
+  const frontBack8k = 20 * Math.log10(toward[6] / away[6])
+  const omniEq = Math.abs(omni[6] - facing(180, 'omni')[6]) < 1e-12
+
+  const st = JSON.parse(JSON.stringify(DEFAULT_STATE))
+  st.objects = []
+  const air = airOf(st.room)
+  const sc = buildAcousticScene(st)
+  const base = computeImagePaths(st, sc, air, 1)
+  st.audio.reflectionGain = 0.5
+  const half = computeImagePaths(st, sc, air, 1)
+  const reflRatio = half[0].bands[3] / base[0].bands[3]
+
+  const ok =
+    airOn < 0.9 && Math.abs(airOff - 1) < 1e-9 &&
+    frontBack8k > 10 && Math.abs(toward[6] - omni[6]) < omni[6] * 0.05 && omniEq &&
+    Math.abs(reflRatio - 0.5) < 1e-9
+  return {
+    test: 'controls',
+    air8kOver125: { on: +airOn.toFixed(4), off: +airOff.toFixed(4) },
+    cardioidFrontBack8kDb: +frontBack8k.toFixed(1),
+    reflectionGainRatio: +reflRatio.toFixed(3),
+    ok,
+  }
+}
+
+/* ------------------------------------------------------------------ */
 
 const results = [
+  testItdRear(),
+  testImageSources(),
+  testMeshTwoWalls(),
+  testLevelWindow(),
+  testSpatializerPaths(),
+  testSpatializerDopplerSwitch(),
+  testDopplerAmount(),
+  testDeadControls(),
+  testSimJob(),
   testBinauralCues(),
   testMeshIntersections(),
   testLevelDoor(),

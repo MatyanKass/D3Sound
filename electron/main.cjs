@@ -1,11 +1,43 @@
-const { app, BrowserWindow, shell } = require('electron')
+const { app, BrowserWindow, shell, session } = require('electron')
 const path = require('node:path')
 const { registerScheme, serve, indexUrl } = require('./serve.cjs')
 
 registerScheme()
 
 // В деве грузим Vite-сервер, в собранном приложении — статические файлы из dist.
-const DEV_URL = process.env.D3_DEV_URL || null
+// D3_DEV_URL (и DevTools вместе с ним) — только в несобранном запуске: в установленной
+// сборке переменная окружения не должна уводить окно на чужой адрес.
+const DEV_URL = !app.isPackaged ? (process.env.D3_DEV_URL || null) : null
+
+// Свой origin: всё, что не он, в окно приложения не пускаем.
+const APP_ORIGIN = new URL(DEV_URL || indexUrl).origin
+
+// Единственное разрешение, которое нужно странице: захват курсора в режимах
+// ходьбы/полёта (canvas.requestPointerLock). Web Audio выводит звук на устройство
+// по умолчанию и разрешений не требует; микрофон, камера, уведомления, геолокация,
+// выбор аудиовыхода и прочее — запрещены.
+const ALLOWED_PERMISSIONS = new Set(['pointerLock'])
+
+function sameOrigin(url) {
+  try { return new URL(url).origin === APP_ORIGIN } catch { return false }
+}
+
+/** Наружу — только веб-ссылки, никаких file:, ms-*, javascript: и т. п. */
+function openExternalSafe(url) {
+  try {
+    const { protocol } = new URL(url)
+    if (protocol === 'https:' || protocol === 'http:') shell.openExternal(url)
+  } catch { /* не URL */ }
+}
+
+function hardenSession(ses) {
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const origin = details?.requestingUrl || wc?.getURL() || ''
+    callback(ALLOWED_PERMISSIONS.has(permission) && sameOrigin(origin))
+  })
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) =>
+    ALLOWED_PERMISSIONS.has(permission) && sameOrigin(requestingOrigin))
+}
 
 /** @type {BrowserWindow|null} */
 let win = null
@@ -24,17 +56,29 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: false,
       backgroundThrottling: false,
     },
   })
 
   win.once('ready-to-show', () => win.show())
 
-  // Внешние ссылки — в системный браузер, а не в окно приложения.
+  // Новые окна не открываем никогда; веб-ссылки — в системный браузер.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    openExternalSafe(url)
     return { action: 'deny' }
   })
+
+  // Навигация и редиректы — только внутри своего origin. Перетащенный в окно файл
+  // или ссылка иначе открылись бы прямо в окне приложения.
+  const guard = (event, url) => {
+    if (sameOrigin(url)) return
+    event.preventDefault()
+    openExternalSafe(url)
+  }
+  win.webContents.on('will-navigate', (e, url) => guard(e, e.url ?? url))
+  win.webContents.on('will-redirect', (e, url) => guard(e, e.url ?? url))
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault())
 
   if (DEV_URL) {
     win.loadURL(DEV_URL)
@@ -55,6 +99,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(() => {
+    hardenSession(session.defaultSession)
     serve(path.join(__dirname, '..', 'dist'))
     createWindow()
     app.on('activate', () => {

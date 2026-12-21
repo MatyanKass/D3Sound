@@ -9,7 +9,9 @@ const { registerScheme, serve, indexUrl } = require('../electron/serve.cjs')
 
 registerScheme()
 
-const shot = process.argv[2] && !process.argv[2].startsWith('-') ? process.argv[2] : path.join(__dirname, '..', 'smoke.png')
+// только явный .png: с флагами Chromium (--mute-audio) argv[2] — сам этот скрипт,
+// и скриншот затирал бы smoke.cjs
+const shot = process.argv.slice(2).find((a) => /\.png$/i.test(a)) || path.join(__dirname, '..', 'smoke.png')
 const errors = []
 
 app.disableHardwareAcceleration()

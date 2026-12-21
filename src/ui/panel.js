@@ -410,7 +410,7 @@ export function buildPanel(root, api) {
   toggle(phys, { label: 'Воздух', path: 'audio.air' })
   toggle(phys, { label: 'Доплер', path: 'audio.doppler' })
   toggle(phys, { label: 'Ранние отражения', path: 'audio.reflections' })
-  select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (30 путей)' }, onChange: (v) => set('audio.order', Number(v)) })
+  select(phys, { label: 'Порядок', path: 'audio.order', options: { 1: '1-й (6 путей)', 2: '2-й (24 пути)' }, onChange: (v) => set('audio.order', Number(v)) })
   slider(phys, { label: 'Прямой звук ×', path: 'audio.directGain', min: 0.1, max: 3, step: 0.05 })
   slider(phys, { label: 'Уровень отраж.', path: 'audio.reflectionGain', min: 0, max: 2, step: 0.01 })
   slider(phys, { label: 'Доплер ×', path: 'audio.dopplerAmount', min: 0, max: 4, step: 0.05 })

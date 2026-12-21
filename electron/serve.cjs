@@ -28,7 +28,8 @@ function serve(root) {
     let pathname = decodeURIComponent(url.pathname)
     if (!pathname || pathname === '/') pathname = '/index.html'
     const file = path.join(base, pathname)
-    if (!file.startsWith(base)) return new Response('Forbidden', { status: 403 })
+    // ровно папка сборки: соседняя «dist2» с тем же префиксом не проходит
+    if (file !== base && !file.startsWith(base + path.sep)) return new Response('Forbidden', { status: 403 })
     try {
       return await net.fetch(pathToFileURL(file).toString())
     } catch {

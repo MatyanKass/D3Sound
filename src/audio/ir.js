@@ -12,6 +12,7 @@
  * вместо синтетического ревербератора.
  */
 import { BANDS, BAND_COUNT } from './materials.js'
+import { woodworthItd } from './head.js'
 
 /** Затухание из-за тени головы на полосу, дБ (максимум для дальнего уха). */
 const SHADOW_DB = [1.5, 3, 6, 9, 13, 17, 19]
@@ -109,15 +110,11 @@ export function buildIR(sim, opts = {}) {
 
       // направление и уши: чем выраженнее приход, тем сильнее межушные признаки
       const f = focus[bin]
+      // латеральная проекция, ослабленная «фокусом»: диффузный бин → почти 0
       const dx = dirs[bin * 3] * f
-      const dy = dirs[bin * 3 + 1] * f
-      const dz = dirs[bin * 3 + 2]
       const shadowL = Math.pow(10, -(shadowDb * (1 + dx) / 2) / 20)
       const shadowR = Math.pow(10, -(shadowDb * (1 - dx) / 2) / 20)
-      const az = Math.atan2(dx, -dz)
-      const thetaAbs = Math.min(Math.PI / 2, Math.abs(az))
-      const itd = (headSize / c) * (thetaAbs + Math.sin(thetaAbs)) * Math.sqrt(Math.max(0, 1 - dy * dy))
-      const itdS = Math.round(itd * fs * (az < 0 ? -1 : 1) * 0.5)
+      const itdS = Math.round(woodworthItd(dx, headSize, c) * fs * 0.5)
 
       // взаимная корреляция ушей: направленный приход — когерентен,
       // рассеянное поле — нет; вдобавок когерентность падает со временем

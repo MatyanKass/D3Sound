@@ -1,4 +1,5 @@
 import { airOf, sabineRT60, sabineBands, roomModes } from '../state.js'
+import { woodworthItd } from '../audio/head.js'
 
 /**
  * Информационная панель: геометрия «источник ↔ слушатель» и простая
@@ -64,8 +65,8 @@ export function createHUD(root) {
 
     const air = airOf(r)
     const c = air.c
-    const azRad = Math.abs(az) * Math.PI / 180
-    const itd = (l.headSize / c) * (Math.min(azRad, Math.PI) + Math.sin(Math.min(azRad, Math.PI))) * 1000
+    // та же модель, что в звуке: Вудворт по латеральному углу (вправо > 0)
+    const itd = Math.abs(woodworthItd(dist > 1e-6 ? lx / dist : 0, l.headSize, c)) * 1000
     const spl = dist > 0.01 ? -20 * Math.log10(dist) : 0
 
     out.dist.textContent = dist.toFixed(2) + ' м'
