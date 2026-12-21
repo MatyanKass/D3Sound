@@ -262,7 +262,7 @@ const api = {
     const yaw = Math.atan2(-(s.x - l.x), -(s.z - l.z)) * 180 / Math.PI
     const dist = Math.hypot(s.x - l.x, s.y - l.y, s.z - l.z)
     const pitch = dist > 1e-6 ? Math.asin((s.y - l.y) / dist) * 180 / Math.PI : 0
-    patch({ 'listener.yaw': Math.round(-yaw), 'listener.pitch': Math.round(pitch) })
+    patch({ 'listener.yaw': Math.round(yaw), 'listener.pitch': Math.round(pitch) })
   },
   setSignal: (type) => audio.setSignal(type, state()),
   setMoveMode: (mode) => { set('movement.mode', mode); controller.setMode(mode) },

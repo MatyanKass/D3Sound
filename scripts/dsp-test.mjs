@@ -16,7 +16,8 @@ import {
 import { MATERIALS } from '../src/audio/materials.js'
 import { soundSpeed, airDensity, absorptionDbPerMeter, pressureFromAltitude } from '../src/audio/air.js'
 import { BANDS } from '../src/audio/materials.js'
-import { buildAcousticScene } from '../src/audio/geometry.js'
+import { buildAcousticScene, intersectObject } from '../src/audio/geometry.js'
+import { toListenerFrame } from '../src/audio/head.js'
 import { simulate } from '../src/audio/simulation.js'
 import { buildIR, measureRT60 } from '../src/audio/ir.js'
 import { computeDirect, computeImagePaths, binauralTaps } from '../src/audio/physics.js'
@@ -864,9 +865,100 @@ function testDeadControls() {
   }
 }
 
+/**
+ * Голова повёрнута так же, как камера сцены (rotation YXZ): источник по
+ * направлению взгляда — спереди, источник справа — громче и раньше в правом
+ * ухе. И в отводах прямого звука, и в импульсной характеристике.
+ */
+function testHeadTurn() {
+  const DEG = Math.PI / 180
+  const rows = []
+  let ok = true
+  for (const [yaw, pitch] of [[0, 0], [90, 0], [-90, 0], [37, 0], [180, 0], [90, 30], [-140, -25]]) {
+    const y = yaw * DEG, p = pitch * DEG
+    // столбцы матрицы Ry(yaw)·Rx(pitch): право и взгляд камеры three.js
+    const fwd = [-Math.sin(y) * Math.cos(p), Math.sin(p), -Math.cos(y) * Math.cos(p)]
+    const right = [Math.cos(y), 0, -Math.sin(y)]
+    const at = (dir) => directTapAt(0, 0, (s) => {
+      Object.assign(s.listener, { yaw, pitch })
+      Object.assign(s.source, { x: dir[0] * 2, y: 2 + dir[1] * 2, z: dir[2] * 2 })
+    }).tap
+    const front = at(fwd), side = at(right)
+    const local = toListenerFrame(fwd, { yaw, pitch })
+    // бин поля, пришедший справа: правый канал ИХ громче левого
+    const bins = 4, energy = new Float64Array(7 * bins)
+    for (let b = 0; b < 7; b++) energy[b * bins + 1] = 1e-3
+    const only = (v) => Float64Array.from([0, v, 0, 0])
+    const ir = buildIR({ energy, bins, binSec: 0.004, dirX: only(right[0]), dirY: only(right[1]), dirZ: only(right[2]), binEnergy: only(1) },
+      { sampleRate: FS, headSize: 0.0875, c: 343, yaw, pitch, maxSeconds: 0.05, seed: 1, scale: 4 })
+    const power = (x) => x.reduce((s, v) => s + v * v, 0)
+    const row = {
+      yaw, pitch, frontZ: +local[2].toFixed(3),
+      frontItdUs: +((front.dl - front.dr) * 1e6).toFixed(1), sideItdUs: +((side.dl - side.dr) * 1e6).toFixed(1),
+      sideHighDb: +(20 * Math.log10(side.gr[2] / side.gl[2])).toFixed(1), irDb: +(10 * Math.log10(power(ir.right) / power(ir.left))).toFixed(1),
+    }
+    rows.push(row)
+    ok = ok && Math.abs(local[2] + 1) < 1e-9 && Math.abs(row.frontItdUs) < 1 &&
+      row.sideItdUs > 500 && row.sideHighDb > 10 && row.irDb > 5
+  }
+  return { test: 'голова:поворот', rows, ok }
+}
+
+/** Расстояния со знаком до граней предмета в его осях (внутри < 0), ближняя — первой. */
+function faceDistances(o, p) {
+  const h = [o.size.x / 2, o.size.y / 2, o.size.z / 2]
+  const d = o.type === 'sphere' ? [Math.hypot(...p) - h[0]]
+    : o.type === 'cylinder' ? [Math.hypot(p[0], p[2]) - h[0], Math.abs(p[1]) - h[1]]
+      : p.map((v, i) => Math.abs(v) - h[i])
+  return d.sort((a, b) => b - a)
+}
+
+/**
+ * Луч изнутри предмета: попадание лежит на поверхности, а нормаль смотрит
+ * внутрь — шаг вдоль неё уводит от поверхности ровно на длину шага.
+ */
+function testInsideNormals() {
+  let rnd = 777
+  const rand = () => ((rnd = (rnd * 1664525 + 1013904223) >>> 0) / 4294967296)
+  const unit = () => {
+    const v = [rand() * 2 - 1, rand() * 2 - 1, rand() * 2 - 1]
+    const l = Math.hypot(...v)
+    return v.map((x) => x / l)
+  }
+  let worst = 0, checked = 0
+  for (const type of ['box', 'sphere', 'cylinder']) {
+    for (let i = 0; i < 200; i++) {
+      const o = {
+        id: 'a', type, material: 'brick', pos: { x: 0.3, y: 2, z: -0.4 },
+        rot: { x: rand() * 360, y: rand() * 360, z: rand() * 360 }, size: { x: 1.2, y: 0.8, z: type === 'box' ? 2 : 1.2 },
+      }
+      const scene = buildAcousticScene({ ...DEFAULT_STATE, room: { ...DEFAULT_STATE.room, width: 20, depth: 20, height: 9 }, objects: [o] })
+      const q = scene.objects[0]
+      const toLocal = (v) => [0, 1, 2].map((k) => q.rot[0][k] * v[0] + q.rot[1][k] * v[1] + q.rot[2][k] * v[2])
+      const from = unit().map((v, k) => q.center[k] + v * 0.3)
+      const d = unit()
+      const slow = intersectObject(q, from, d)
+      const fast = makeHit()
+      intersectSceneFast(scene, ...from, ...d, fast)
+      for (const hit of [slow, { t: fast.t, normal: [fast.nx, fast.ny, fast.nz] }]) {
+        const step = 1e-3
+        const p = from.map((v, k) => v + d[k] * hit.t - q.center[k])
+        const at = faceDistances(o, toLocal(p))
+        if (at[1] > -3 * step) continue              // у ребра ближайшая грань не одна
+        const inside = faceDistances(o, toLocal(p.map((v, k) => v + hit.normal[k] * step)))
+        worst = Math.max(worst, Math.abs(at[0]), Math.abs(inside[0] + step))
+        checked++
+      }
+    }
+  }
+  return { test: 'предмет:нормаль изнутри', checked, worst: +worst.toExponential(1), ok: worst < 1e-6 && checked > 1000 }
+}
+
 /* ------------------------------------------------------------------ */
 
 const results = [
+  testHeadTurn(),
+  testInsideNormals(),
   testItdRear(),
   testImageSources(),
   testMeshTwoWalls(),

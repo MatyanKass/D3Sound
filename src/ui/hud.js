@@ -1,5 +1,5 @@
 import { airOf, sabineRT60, sabineBands, roomModes } from '../state.js'
-import { woodworthItd } from '../audio/head.js'
+import { woodworthItd, toListenerFrame } from '../audio/head.js'
 
 /**
  * Информационная панель: геометрия «источник ↔ слушатель» и простая
@@ -56,10 +56,9 @@ export function createHUD(root) {
     const dx = s.x - l.x, dy = s.y - l.y, dz = s.z - l.z
     const dist = Math.hypot(dx, dy, dz)
 
-    // в систему координат слушателя (перед = -Z при yaw = 0)
-    const yaw = -l.yaw * Math.PI / 180
-    const lx = dx * Math.cos(yaw) - dz * Math.sin(yaw)
-    const lz = dx * Math.sin(yaw) + dz * Math.cos(yaw)
+    // в систему координат слушателя (перед = -Z при yaw = 0). Азимут — в плане,
+    // без наклона головы; боковая проекция, а с ней и ITD, от наклона не зависят
+    const [lx, , lz] = toListenerFrame([dx, dy, dz], { yaw: l.yaw, pitch: 0 })
     const az = Math.atan2(lx, -lz) * 180 / Math.PI
     const elev = dist > 1e-6 ? Math.asin(dy / dist) * 180 / Math.PI : 0
 

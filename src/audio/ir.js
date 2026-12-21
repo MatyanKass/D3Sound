@@ -12,7 +12,7 @@
  * вместо синтетического ревербератора.
  */
 import { BANDS, BAND_COUNT } from './materials.js'
-import { woodworthItd } from './head.js'
+import { woodworthItd, toListenerFrame } from './head.js'
 
 /** Затухание из-за тени головы на полосу, дБ (максимум для дальнего уха). */
 const SHADOW_DB = [1.5, 3, 6, 9, 13, 17, 19]
@@ -22,8 +22,7 @@ export function buildIR(sim, opts = {}) {
   const headSize = opts.headSize || 0.11
   const c = opts.c || 343
   const scale = opts.scale || 4          // перевод энергии в амплитуду (2 / радиус приёмника)
-  const yaw = (opts.yaw || 0) * Math.PI / 180
-  const pitch = (opts.pitch || 0) * Math.PI / 180
+  const head = { yaw: opts.yaw || 0, pitch: opts.pitch || 0 }
   const seed = opts.seed || 12345
 
   const { energy, dirX, dirY, dirZ, binEnergy, bins, binSec } = sim
@@ -77,16 +76,10 @@ export function buildIR(sim, opts = {}) {
     focus[i] = binEnergy && binEnergy[i] > 0 ? Math.min(1, l / binEnergy[i]) : 0
     if (l < 1e-12) { dirs[i * 3] = 0; dirs[i * 3 + 1] = 0; dirs[i * 3 + 2] = -1; continue }
     x /= l; y /= l; z /= l
-    // мир → голова (сначала yaw, потом pitch)
-    const cy = Math.cos(-yaw), sy = Math.sin(-yaw)
-    const x1 = x * cy - z * sy
-    const z1 = x * sy + z * cy
-    const cp = Math.cos(-pitch), sp = Math.sin(-pitch)
-    const y2 = y * cp - z1 * sp
-    const z2 = y * sp + z1 * cp
-    dirs[i * 3] = x1
-    dirs[i * 3 + 1] = y2
-    dirs[i * 3 + 2] = z2
+    const local = toListenerFrame([x, y, z], head)
+    dirs[i * 3] = local[0]
+    dirs[i * 3 + 1] = local[1]
+    dirs[i * 3 + 2] = local[2]
   }
 
   for (let b = 0; b < B; b++) {

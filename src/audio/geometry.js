@@ -219,16 +219,21 @@ function intersectSphere(obj, o, d) {
   const inv = 1 / obj.radius
   return {
     t,
-    normal: [(p[0] - obj.center[0]) * inv, (p[1] - obj.center[1]) * inv, (p[2] - obj.center[2]) * inv],
+    normal: facing([(p[0] - obj.center[0]) * inv, (p[1] - obj.center[1]) * inv, (p[2] - obj.center[2]) * inv], d),
     surf: obj.surf, kind: 'object', id: obj.id,
   }
+}
+
+/** Нормаль навстречу лучу: луч, вышедший изнутри предмета, отражается внутрь. */
+function facing(n, d) {
+  return n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0 ? [-n[0], -n[1], -n[2]] : n
 }
 
 function intersectOBB(obj, o, d) {
   const lo = toLocal(obj.rot, [o[0] - obj.center[0], o[1] - obj.center[1], o[2] - obj.center[2]])
   const ld = toLocal(obj.rot, d)
   let tmin = -Infinity, tmax = Infinity
-  let hitAxis = 0, hitSign = 1
+  let axisIn = 0, axisOut = 0
   for (let i = 0; i < 3; i++) {
     const h = obj.half[i]
     if (Math.abs(ld[i]) < 1e-9) {
@@ -238,16 +243,18 @@ function intersectOBB(obj, o, d) {
     const inv = 1 / ld[i]
     let t1 = (-h - lo[i]) * inv
     let t2 = (h - lo[i]) * inv
-    let s = -1
-    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; s = 1 }
-    if (t1 > tmin) { tmin = t1; hitAxis = i; hitSign = s }
-    if (t2 < tmax) tmax = t2
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp }
+    if (t1 > tmin) { tmin = t1; axisIn = i }
+    if (t2 < tmax) { tmax = t2; axisOut = i }
     if (tmin > tmax) return null
   }
-  const t = tmin > EPS ? tmin : tmax
+  // снаружи луч входит через ближнюю грань, изнутри — выходит через дальнюю
+  const outside = tmin > EPS
+  const t = outside ? tmin : tmax
   if (t < EPS) return null
+  const axis = outside ? axisIn : axisOut
   const ln = [0, 0, 0]
-  ln[hitAxis] = tmin > EPS ? hitSign : -hitSign
+  ln[axis] = ld[axis] > 0 ? -1 : 1
   return { t, normal: toWorld(obj.rot, ln), surf: obj.surf, kind: 'object', id: obj.id }
 }
 
@@ -291,7 +298,7 @@ function intersectCylinder(obj, o, d) {
     }
   }
   if (!ln) return null
-  return { t: best, normal: toWorld(obj.rot, ln), surf: obj.surf, kind: 'object', id: obj.id }
+  return { t: best, normal: facing(toWorld(obj.rot, ln), d), surf: obj.surf, kind: 'object', id: obj.id }
 }
 
 /** Ближайшее пересечение луча со сценой (комната + объекты). */
@@ -387,7 +394,7 @@ export function intersectSceneFast(scene, ox, oy, oz, dx, dy, dz, hit) {
 
 /**
  * Точное пересечение с объектом. Возвращает t (или -1) и, если попал,
- * пишет нормаль в hit.nx/ny/nz.
+ * пишет в hit.nx/ny/nz нормаль, повёрнутую навстречу лучу.
  */
 function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
   const cx = ox - obj.center[0], cy = oy - obj.center[1], cz = oz - obj.center[2]
@@ -399,9 +406,9 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
     if (disc < 0) return -1
     const sq = Math.sqrt(disc)
     let t = -b - sq
-    if (t < 1e-4) t = -b + sq
+    let inv = 1 / obj.radius
+    if (t < 1e-4) { t = -b + sq; inv = -inv }      // выход изнутри: нормаль внутрь
     if (t < 1e-4 || t >= tMax) return -1
-    const inv = 1 / obj.radius
     hit.nx = (cx + dx * t) * inv
     hit.ny = (cy + dy * t) * inv
     hit.nz = (cz + dz * t) * inv
@@ -454,6 +461,7 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
       }
     }
     if (best < 0) return -1
+    if (lnx * ldx + lny * ldy + lnz * ldz > 0) { lnx = -lnx; lny = -lny; lnz = -lnz }
     hit.nx = r[0] * lnx + r[1] * lny + r[2] * lnz
     hit.ny = r[3] * lnx + r[4] * lny + r[5] * lnz
     hit.nz = r[6] * lnx + r[7] * lny + r[8] * lnz
@@ -462,7 +470,7 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
 
   // ориентированный ящик
   let tmin = -Infinity, tmax = Infinity
-  let axis = 0, sign = 1
+  let axisIn = 0, axisOut = 0
   const lo = [lox, loy, loz]
   const ld = [ldx, ldy, ldz]
   for (let i = 0; i < 3; i++) {
@@ -474,18 +482,20 @@ function objectHitFast(obj, ox, oy, oz, dx, dy, dz, tMax, hit) {
     const inv = 1 / ld[i]
     let t1 = (-h - lo[i]) * inv
     let t2 = (h - lo[i]) * inv
-    let sg = -1
-    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; sg = 1 }
-    if (t1 > tmin) { tmin = t1; axis = i; sign = sg }
-    if (t2 < tmax) tmax = t2
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp }
+    if (t1 > tmin) { tmin = t1; axisIn = i }
+    if (t2 < tmax) { tmax = t2; axisOut = i }
     if (tmin > tmax) return -1
   }
-  const t = tmin > 1e-4 ? tmin : tmax
+  // снаружи луч входит через ближнюю грань, изнутри — выходит через дальнюю
+  const outside = tmin > 1e-4
+  const t = outside ? tmin : tmax
   if (t < 1e-4 || t >= tMax) return -1
-  const s2 = tmin > 1e-4 ? sign : -sign
-  const lnx = axis === 0 ? s2 : 0
-  const lny = axis === 1 ? s2 : 0
-  const lnz = axis === 2 ? s2 : 0
+  const axis = outside ? axisIn : axisOut
+  const sign = ld[axis] > 0 ? -1 : 1
+  const lnx = axis === 0 ? sign : 0
+  const lny = axis === 1 ? sign : 0
+  const lnz = axis === 2 ? sign : 0
   hit.nx = r[0] * lnx + r[1] * lny + r[2] * lnz
   hit.ny = r[3] * lnx + r[4] * lny + r[5] * lnz
   hit.nz = r[6] * lnx + r[7] * lny + r[8] * lnz

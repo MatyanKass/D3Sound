@@ -15,7 +15,7 @@
  */
 import { MATERIALS, BANDS, BAND_COUNT } from './materials.js'
 import { directOcclusion, pathOcclusion } from './occlusion.js'
-import { woodworthItd } from './head.js'
+import { woodworthItd, toListenerFrame } from './head.js'
 
 const DEG = Math.PI / 180
 
@@ -239,19 +239,6 @@ function hitPoint(img, L, plane) {
   ]
   out[i] = plane.value
   return out
-}
-
-/** Перевод мирового направления в систему слушателя (yaw, затем pitch). */
-export function toListenerFrame(dir, listener) {
-  const yaw = -listener.yaw * DEG
-  const pitch = -listener.pitch * DEG
-  const cy = Math.cos(yaw), sy = Math.sin(yaw)
-  const x1 = dir[0] * cy - dir[2] * sy
-  const z1 = dir[0] * sy + dir[2] * cy
-  const cp = Math.cos(pitch), sp = Math.sin(pitch)
-  const y2 = dir[1] * cp - z1 * sp
-  const z2 = dir[1] * sp + z1 * cp
-  return [x1, y2, z2]
 }
 
 /**
