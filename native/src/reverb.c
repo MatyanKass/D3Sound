@@ -24,7 +24,7 @@ int d3s_fdn_init(d3s_fdn *f, double fs) {
     total += f->ap[i].size;
   }
   f->memory_size = total;
-  m = f->memory = (float *)calloc(total, sizeof(float));
+  m = f->memory = (float *)d3s_calloc(total, sizeof(float));
   if (!m) return 0;
   for (i = 0; i < N; i++) {
     f->line[i].buf = m;
@@ -42,7 +42,7 @@ int d3s_fdn_init(d3s_fdn *f, double fs) {
   return 1;
 }
 
-void d3s_fdn_free(d3s_fdn *f) { free(f->memory); memset(f, 0, sizeof *f); }
+void d3s_fdn_free(d3s_fdn *f) { d3s_free(f->memory); memset(f, 0, sizeof *f); }
 
 void d3s_fdn_set(d3s_fdn *f, const double delays[N], double rt60, double damp, double predelay) {
   double comp;

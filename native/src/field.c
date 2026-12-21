@@ -59,12 +59,12 @@ static void lambert(const double n[3], d3s_rng *rng, double out[3]) {
 }
 
 void d3s_field_free(d3s_field *f) {
-  free(f->energy);             /* остальные массивы — в том же блоке */
+  d3s_free(f->energy);             /* остальные массивы — в том же блоке */
   memset(f, 0, sizeof *f);
 }
 
-d3s_result d3s_simulate(const d3s_snapshot *s, const double S[3], const double L[3], const d3s_air *air,
-                        const d3s_sim_params *p, const d3s_atomic_int *cancel, d3s_field *f) {
+d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double S[3], const double L[3],
+                        const d3s_air *air, const d3s_sim_params *p, const d3s_atomic_int *cancel, d3s_field *f) {
   const int rays = D3S_MAX(16, p->rays);
   const double receiver2 = p->receiver * p->receiver, c = air->c;
   float air_k[B8] = {0}, e[B8];
@@ -78,7 +78,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const double S[3], const double L
   f->bins = (int)ceil(p->seconds / f->bin_sec);
   f->receiver = p->receiver;
   if (f->bins < 1) return D3S_ERR_ARGUMENT;
-  f->energy = (double *)calloc((size_t)f->bins * (D3S_BANDS + 4), sizeof(double));
+  f->energy = (double *)d3s_calloc((size_t)f->bins * (D3S_BANDS + 4), sizeof(double));
   if (!f->energy) return D3S_ERR_MEMORY;
   for (k = 0; k < 3; k++) f->dir[k] = f->energy + (size_t)f->bins * (D3S_BANDS + k);
   f->bin_energy = f->energy + (size_t)f->bins * (D3S_BANDS + 3);
@@ -111,7 +111,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const double S[3], const double L
       d3s_hit hit;
       double at[3], to[3], reach, arrival;
       float seg, total = 0, spread = 0;
-      if (!d3s_trace(s, pos, d, &hit)) break;
+      if (!d3s_trace(s, g, pos, d, &hit)) break;
       f->bounces++;
       dist += hit.t;
       if (dist / c > p->seconds) break;
@@ -132,7 +132,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const double S[3], const double L
         arrival = (dist + reach) / c;
         if (reach > 0.08 && arrival < p->seconds
             && total * receiver2 / (reach * reach) > p->energy_floor * 0.02
-            && !d3s_occluded(s, at, L, -1)) {
+            && !d3s_occluded(s, g, at, L)) {
           double cosn = fabs(to[0] * hit.n[0] + to[1] * hit.n[1] + to[2] * hit.n[2]);
           float det = (float)(cosn * receiver2 / (reach * reach)), r = (float)reach, got[B8];
           int bin = D3S_MIN(f->bins - 1, (int)(arrival / f->bin_sec));
@@ -203,7 +203,7 @@ static void filter_band(const float *src, float *dst, int n, int band, double fs
 }
 
 void d3s_ir_free(d3s_ir *ir) {
-  free(ir->left);              /* right — в том же блоке */
+  d3s_free(ir->left);              /* right — в том же блоке */
   memset(ir, 0, sizeof *ir);
 }
 
@@ -216,7 +216,7 @@ d3s_result d3s_ir_build(const d3s_field *f, const d3s_head *h, double c, double 
   const int lag = (int)floor(h->radius / c * fs + 0.5) + 2;
   double peak = 0, seconds;
   float *noise_a, *noise_b, *band_a, *band_b, *rho, *beta, *work;
-  struct { double x, y, z, focus; int itd; } *dir;
+  struct { double x, focus; int itd; } *dir;
   d3s_rng rng;
   int i, b, k, last = 0, n;
 
@@ -234,10 +234,10 @@ d3s_result d3s_ir_build(const d3s_field *f, const d3s_head *h, double c, double 
   seconds = D3S_MIN(max_seconds, (last + 2) * f->bin_sec);
   n = (int)floor(D3S_MAX(0.05, seconds) * fs + 0.5);
 
-  ir->left = (float *)calloc((size_t)n * 2, sizeof(float));
-  work = (float *)malloc((size_t)n * 6 * sizeof(float));
-  dir = malloc((size_t)bins * sizeof *dir);
-  if (!ir->left || !work || !dir) { free(work); free(dir); d3s_ir_free(ir); return D3S_ERR_MEMORY; }
+  ir->left = (float *)d3s_calloc((size_t)n * 2, sizeof(float));
+  work = (float *)d3s_alloc((size_t)n * 6 * sizeof(float));
+  dir = d3s_alloc((size_t)bins * sizeof *dir);
+  if (!ir->left || !work || !dir) { d3s_free(work); d3s_free(dir); d3s_ir_free(ir); return D3S_ERR_MEMORY; }
   ir->right = ir->left + n;
   ir->length = n;
   noise_a = work; noise_b = work + n; band_a = work + (size_t)n * 2; band_b = work + (size_t)n * 3;
@@ -257,13 +257,8 @@ d3s_result d3s_ir_build(const d3s_field *f, const d3s_head *h, double c, double 
     for (k = 0; k < 3; k++) v[k] = f->dir[k][i];
     l = d3s_segment(zero, v, u);
     dir[i].focus = f->bin_energy[i] > 0 ? D3S_MIN(1.0, l / f->bin_energy[i]) : 0;
-    if (l < 1e-12) { dir[i].x = dir[i].y = 0; dir[i].z = -1; }
-    else {
-      dir[i].x = (m[0] * u[0] + m[1] * u[1] + m[2] * u[2]) * dir[i].focus;
-      dir[i].y = (m[3] * u[0] + m[4] * u[1] + m[5] * u[2]) * dir[i].focus;
-      dir[i].z = m[6] * u[0] + m[7] * u[1] + m[8] * u[2];
-    }
-    dir[i].itd = (int)floor(d3s_woodworth(dir[i].x, dir[i].y, dir[i].z, h->radius, c) * fs * 0.5 + 0.5);
+    dir[i].x = l < 1e-12 ? 0 : (m[0] * u[0] + m[1] * u[1] + m[2] * u[2]) * dir[i].focus;
+    dir[i].itd = (int)floor(d3s_woodworth(dir[i].x, h->radius, c) * fs * 0.5 + 0.5);
   }
 
   /* когерентность ушей: направленный приход — высокая, хвост — низкая */
@@ -299,8 +294,8 @@ d3s_result d3s_ir_build(const d3s_field *f, const d3s_head *h, double c, double 
       if (i + ir_ >= 0 && i + ir_ < n) ir->right[i + ir_] += (float)(a * sr * (rho[i] * band_a[i] + beta[i] * band_b[i]));
     }
   }
-  free(work);
-  free(dir);
+  d3s_free(work);
+  d3s_free(dir);
   for (i = 0; i < n * 2; i++) ir->peak = D3S_MAX(ir->peak, fabsf(ir->left[i]));
   ir->empty = ir->peak < 1e-9f;
   return D3S_OK;

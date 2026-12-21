@@ -3,7 +3,7 @@
 int d3s_fft_init(d3s_fft *f, int n) {
   int half, i;
   f->n = n;
-  f->cosv = (float *)malloc((size_t)n * 2 * sizeof(float));
+  f->cosv = (float *)d3s_alloc((size_t)n * 2 * sizeof(float));
   f->sinv = f->cosv ? f->cosv + n : NULL;
   if (!f->cosv) return 0;
   /* множители каждой ступени лежат подряд, начиная с индекса half */
@@ -16,7 +16,7 @@ int d3s_fft_init(d3s_fft *f, int n) {
   return 1;
 }
 
-void d3s_fft_free(d3s_fft *f) { free(f->cosv); memset(f, 0, sizeof *f); }
+void d3s_fft_free(d3s_fft *f) { d3s_free(f->cosv); memset(f, 0, sizeof *f); }
 
 static void forward_pass(float *D3S_RESTRICT ar, float *D3S_RESTRICT ai, float *D3S_RESTRICT br, float *D3S_RESTRICT bi,
                          const float *D3S_RESTRICT c, const float *D3S_RESTRICT s, int half) {

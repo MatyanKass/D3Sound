@@ -2,6 +2,7 @@
 #ifndef D3S_PLATFORM_H
 #define D3S_PLATFORM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(_WIN32)
@@ -26,6 +27,14 @@
 #else
 #  define D3S_RESTRICT __restrict__
 #endif
+
+/* ---------------- память ---------------- */
+
+/* Через распределитель из d3s_set_allocator; по умолчанию malloc и free. */
+void *d3s_alloc(size_t size);
+void *d3s_calloc(size_t count, size_t size);
+void *d3s_grow(void *p, size_t old_size, size_t size);   /* p остаётся целым при неудаче */
+void d3s_free(void *p);
 
 /* ---------------- атомики: int32 и указатели ---------------- */
 

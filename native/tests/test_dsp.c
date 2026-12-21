@@ -151,13 +151,13 @@ static void test_head(void) {
   int deg, k;
   h.radius = 0.0875;
   memset(h.pos, 0, sizeof h.pos);
-  /* спереди и сзади сдвига нет, зеркальные углы дают одинаковый сдвиг */
-  CHECK(fabs(d3s_woodworth(0, 0, -1, 0.0875, 343)) < 1e-12, "ITD спереди");
-  CHECK(fabs(d3s_woodworth(1e-9, 0, 1, 0.0875, 343)) < 1e-9, "ITD сзади (в JS — максимум)");
-  CHECK_NEAR(d3s_woodworth(1, 0, 0, 0.0875, 343.2), 0.000655, 2e-6, 0, "ITD сбоку");
+  /* спереди и сзади сдвига нет, слева и справа он зеркален */
+  CHECK(fabs(d3s_woodworth(0, 0.0875, 343)) < 1e-12, "ITD спереди и сзади");
+  CHECK_NEAR(d3s_woodworth(1, 0.0875, 343.2), 0.000655, 2e-6, 0, "ITD сбоку");
   for (deg = 0; deg < 90; deg += 10) {
     double a = deg * D3S_PI / 180;
-    CHECK_NEAR(d3s_woodworth(sin(a), 0, -cos(a), 0.0875, 343), d3s_woodworth(sin(a), 0, cos(a), 0.0875, 343), 1e-12, 0, "симметрия %d", deg);
+    CHECK_NEAR(d3s_woodworth(sin(a), 0.0875, 343), -d3s_woodworth(-sin(a), 0.0875, 343), 1e-12, 0, "симметрия %d", deg);
+    CHECK_NEAR(d3s_woodworth(sin(a), 0.0875, 343), 0.0875 / 343 * (a + sin(a)), 1e-12, 0, "формула Вудворта %d", deg);
   }
   /* куда бы ни смотрела голова, источник по направлению взгляда — спереди */
   for (deg = 0; deg < 360; deg += 15) {
@@ -199,7 +199,7 @@ static void test_field(float w, float d, float h, int mat, double dist) {
   int i;
   d3s_air_init(&air, 20, 45, 101.325);
   p.rays = 2048; p.seconds = 4; p.seed = 3; p.min_order = 1;
-  CHECK(d3s_simulate(d3s_scene_snapshot(s), S, L, &air, &p, NULL, &f) == D3S_OK, "симуляция");
+  CHECK(d3s_simulate(d3s_scene_snapshot(s), NULL, S, L, &air, &p, NULL, &f) == D3S_OK, "симуляция");
   for (i = 0; i < f.bins; i++) sum += f.energy[2 * f.bins + i];
   theory = 16 * D3S_PI / (area * d3s_material_builtin(mat)->absorption[2]);
   db = 10 * log10(sum * 16 / theory);

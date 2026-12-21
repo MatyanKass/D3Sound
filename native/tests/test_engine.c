@@ -169,9 +169,10 @@ static void test_field(void) {
     d3s_engine_set_reverb(e, k == 1 ? D3S_REVERB_OFF : k == 2 ? D3S_REVERB_FDN : D3S_REVERB_CONVOLUTION);
     d3s_engine_set_listener(e, v3(0, 1.6f, 0), v3(0, 0, -1), UP);
     v = play(e, s, v3(0, 1.6f, -2), 0);
-    run(e, 0.1, NULL);
-    CHECK(d3s_voice_get_info(e, v, &info) == D3S_OK && info.paths == (k == 3 ? 1 : 31), "путей %d", info.paths);
+    run(e, 0.01, NULL);
+    CHECK(d3s_voice_get_info(e, v, &info) == D3S_OK && info.paths == (k == 3 ? 1 : 25), "путей %d", info.paths);
     CHECK((info.field_slot >= 0) == (k == 0 || k == 3), "слот %d", info.field_slot);
+    run(e, 0.1, NULL);
     run(e, 0.5, tail[k]);
     d3s_sound_destroy(s);
     d3s_scene_destroy(room);        /* сцена больше не нужна: у движка снимок */
@@ -290,7 +291,8 @@ static void test_voices(void) {
   int i;
   for (i = 0; i < 16; i++) v[i] = play(e, loop, v3((float)i, 0, -3), 1);
   p.sound = loop;
-  CHECK(!d3s_voice_play(e, &p), "семнадцатый голос из шестнадцати");
+  p.priority = 127;
+  CHECK(!d3s_voice_play(e, &p), "семнадцатый голос из шестнадцати, и он не важнее");
   run(e, 0.3, sound);
   CHECK(sound[0] > 0.01, "голоса молчат");
   d3s_sound_destroy(loop);              /* данные живут, пока играют голоса */

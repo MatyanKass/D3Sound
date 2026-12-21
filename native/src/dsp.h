@@ -21,9 +21,47 @@ void d3s_fft_inverse(const d3s_fft *f, float *D3S_RESTRICT re, float *D3S_RESTRI
 
 /* ---------------- спатиализатор ---------------- */
 
+/*
+ * Линии задержки голосов собраны из кусков общего запаса. Голос держит столько
+ * прошлого, сколько ещё может прозвучать: близкому источнику хватает сотых
+ * долей секунды, дальнему нужна секунда. Кусок, которого нет, читается как
+ * тишина. Свободными кусками распоряжается только звуковой поток, поэтому
+ * блокировок нет; игровой лишь выделяет новые сегменты и публикует их число.
+ */
+#define D3S_CHUNK 256            /* отсчётов в куске; полос в нём три */
+#define D3S_SEGMENT 512          /* кусков в одном выделении: 1.5 МБ */
+#define D3S_SLACK_SECONDS 0.05   /* прошлое про запас — на скачок чуть подальше */
+
+typedef struct d3s_pool {
+  float **segments;
+  int segment_max;
+  int allocated;                 /* игровой поток */
+  d3s_atomic_int published;      /* игра → звук */
+  int segment_count, spare_count;   /* звуковой поток */
+  int32_t *spare;                /* стопка свободных кусков */
+} d3s_pool;
+int d3s_pool_init(d3s_pool *p, int max_chunks);
+void d3s_pool_free(d3s_pool *p);
+/* Игровой поток: довести общий запас до chunks кусков. 0 — не хватило памяти. */
+int d3s_pool_reserve(d3s_pool *p, int chunks);
+/* Звуковой поток, раз в блок: принять новую память. */
+void d3s_pool_sync(d3s_pool *p);
+
+/*
+ * Задержка пути = общая часть ± половина разницы между ушами. Общую ведёт
+ * пружина с критическим затуханием: игра сообщает положения рывками, раз в
+ * кадр, и без сглаживания скорости рывки слышны как дрожание тона. Разница
+ * между ушами мала, ей хватает прямой линии от кадра к кадру.
+ */
 typedef struct d3s_tap_state {
-  int active, moving;            /* moving — ждёт тишины, чтобы сменить задержку скачком */
-  double delay[2], target_delay[2];
+  int active;
+  int jump;                      /* цель ушла скачком: перейти к ней вторым чтением */
+  int fade, fade_total;          /* отсчётов до конца такого перехода и всего */
+  int ramp;                      /* отсчётов до конца подвода усилений и side */
+  double delay, rate, goal;      /* общая задержка, её скорость и цель, в отсчётах */
+  double slope;                  /* скорость цели по игровым часам */
+  double old_delay;
+  float side, side_goal, old_side;
   float gain[2][3], target[2][3];
 } d3s_tap_state;
 
@@ -31,26 +69,39 @@ typedef struct d3s_biquad { double x1, x2, y1, y2; } d3s_biquad;
 
 /*
  * Один источник: сигнал делится на три полосы, и каждый путь читает их
- * из кольца со своей задержкой на каждое ухо.
+ * из линии задержки в своём месте для каждого уха.
  */
 typedef struct d3s_spatializer {
+  d3s_pool *pool;
   double fs;
-  int ring, guard, w;
-  float *buf[3];
+  int32_t *map;                  /* кольцо номеров кусков, -1 — тишина */
+  int map_size;                  /* степень двойки */
+  int64_t w, first;              /* записано отсчётов; самый старый удерживаемый кусок */
+  int64_t end;                   /* где кончился источник; -1 — ещё звучит */
+  double max_delay;
+  double time;                   /* игровое время последнего сообщения, с */
+  double interval;               /* среднее между сообщениями, отсчётов */
+  int fresh;                     /* ещё не звучал */
   float low, mid;                /* состояния однополюсников */
-  d3s_tap_state taps[D3S_MAX_PATHS];
+  float a_low, a_mid;
+  d3s_tap_state taps[D3S_TAPS];
   double notch_hz, notch_db, target_hz, target_db;
   d3s_biquad notch[2];
-  int fast_delay;                /* доплер выключен: задержки догоняют быстрее */
 } d3s_spatializer;
 
-/* Память под кольцо выделяется один раз. */
-int d3s_spat_init(d3s_spatializer *s, double fs, double max_seconds, int max_block);
+int d3s_spat_init(d3s_spatializer *s, d3s_pool *pool, double fs, double max_seconds);
 void d3s_spat_free(d3s_spatializer *s);
 void d3s_spat_reset(d3s_spatializer *s);
-void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count);
-/* Прибавляет к l и r; n <= max_block */
-void d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, int n);
+/* Сколько кусков займёт голос, самый длинный путь которого — seconds. */
+int d3s_spat_chunks(double fs, double seconds, int block);
+/* time — игровые часы в секундах: по ним движение отличается от скачка. */
+void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count, double time);
+/*
+ * Прибавляет к l и r. in == NULL — источник молчит. l == NULL — идёт только
+ * время, звук не считается. ending — источник кончился. Возвращает 0, когда
+ * всё уже прозвучало; ответ зависит только от времени, а не от сигнала.
+ */
+int d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, int n, int ending);
 
 /* ---------------- FDN ---------------- */
 

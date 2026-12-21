@@ -8,7 +8,7 @@ import {
 } from '../../src/state.js'
 import { BANDS, MATERIALS } from '../../src/audio/materials.js'
 import { buildAcousticScene, intersectSceneFast, makeHit } from '../../src/audio/geometry.js'
-import { computeDirect, computeImagePaths, binauralTaps, toListenerFrame } from '../../src/audio/physics.js'
+import { computeDirect, computeImagePaths, binauralTaps } from '../../src/audio/physics.js'
 import { simulate } from '../../src/audio/simulation.js'
 import { buildIR } from '../../src/audio/ir.js'
 
@@ -64,9 +64,6 @@ function addScene(name, state, level, { yaw = 0, pitch = 0 } = {}) {
   state = clone(state)
   state.listener.yaw = yaw
   state.listener.pitch = pitch
-  // JS не проверяет предметы, если луч прошёл мимо сетки: окно-стекло для него — дыра.
-  // В C это исправлено, поэтому в сверке окна нет ни там, ни там.
-  if (level >= 0) state.objects = state.objects.filter((o) => o.name !== 'Окно')
   const r = state.room
   const air = airOf(r)
   const scene = buildAcousticScene(state)
@@ -82,11 +79,7 @@ function addScene(name, state, level, { yaw = 0, pitch = 0 } = {}) {
   for (const p of paths) images.push(`{${num(p.delay)},${arr(p.bands)}}`)
   const taps = binauralTaps([direct, ...paths], state, air)
   const firstTap = tapsOut.length
-  for (const t of taps) {
-    // сзади JS-движок считает ITD с ошибкой (угол обрезан до 90°), там сверяем только уровни
-    const front = toListenerFrame(t.path.dir, state.listener)[2] <= 0
-    tapsOut.push(`{${front ? 1 : 0},${arr([t.dl, t.dr, ...t.gl, ...t.gr, t.notch, t.notchDb])}}`)
-  }
+  for (const t of taps) tapsOut.push(arr([t.dl, t.dr, ...t.gl, ...t.gr, t.notch, t.notchDb]))
   // траектории хаотичны, поэтому поле сверяется по среднему и разбросу за SEEDS прогонов
   const runs = []
   for (let seed = 1; seed <= SEEDS; seed++) {
@@ -129,7 +122,7 @@ applyLevel(null)
 
 out.push(`static const struct { int shape, mat; double v[9]; } g_objects[] = {\n${objects.join(',\n')}\n};`)
 out.push(`static const struct { double delay, bands[7]; } g_images[] = {\n${images.join(',\n')}\n};`)
-out.push(`static const struct { int front; double v[10]; } g_taps[] = {\n${tapsOut.join(',\n')}\n};`)
+out.push(`static const double g_taps[][10] = {\n${tapsOut.join(',\n')}\n};`)
 out.push(`static const struct { const char *name; int level; double room[3]; int mats[3]; double air[3], S[3], L[3], yaw, pitch;
   int first_object, objects; double delay, bands[7], loss_db; int first_image, images, first_tap, taps;
   double mean[16], dev[16]; /* отскоки, вклады, энергия, RT60 */ } g_scenes[] = {\n${scenes.join(',\n')}\n};`)
@@ -145,9 +138,7 @@ out.push(`static const struct { const char *name; int level; double room[3]; int
       let d = [rnd() * 2 - 1, rnd() * 2 - 1, rnd() * 2 - 1]
       const l = Math.hypot(...d); d = d.map((v) => v / l)
       const ok = intersectSceneFast(scene, ...o, ...d, hit)
-      // изнутри повёрнутого ящика JS берёт нормаль входной грани, а не выходной
-      const inside = scene.objects.some((q) => o.every((v, k) => v > q.aabb[k] && v < q.aabb[k + 3]))
-      rows.push(`{${level},${first},${n},${inside ? 1 : 0},${arr([...o, ...d, ok ? hit.t : -1, hit.nx, hit.ny, hit.nz])}}`)
+      rows.push(`{${level},${first},${n},${arr([...o, ...d, ok ? hit.t : -1, hit.nx, hit.ny, hit.nz])}}`)
     }
   }
   applyLevel('twoRooms')
@@ -172,7 +163,7 @@ out.push(`static const struct { const char *name; int level; double room[3]; int
   }
   shoot(buildAcousticScene(st), () => [(rnd() - 0.5) * 11, 0.1 + rnd() * 4.8, (rnd() - 0.5) * 11], -1, 400, 0, 24)
   out.push(`static const struct { int shape, mat; double v[9]; } g_ray_objects[] = {\n${ray.join(',\n')}\n};`)
-  out.push(`static const struct { int level, first, objects, inside; double v[10]; } g_rays[] = {\n${rows.join(',\n')}\n};`)
+  out.push(`static const struct { int level, first, objects; double v[10]; } g_rays[] = {\n${rows.join(',\n')}\n};`)
 }
 
 /* ---------------- импульсная характеристика ---------------- */
@@ -216,25 +207,22 @@ function processor(file, random) {
 {
   const p = processor('spatializer.js', () => 0)
   const rnd = mulberry32(5)
-  const steps = [0, 60, 90].map((at, i) => ({
-    at,
-    taps: [
-      { dl: 0.0161 + i * 0.0007, dr: 0.0159 + i * 0.0005, gl: [0.14, 0.10, 0.04], gr: [0.16, 0.15, 0.13], notch: 7466, notchDb: -13 },
-      { dl: 0.0326 - i * 0.001, dr: 0.0324, gl: [0.07, 0.05, 0.02 + i * 0.01], gr: [0.08, 0.06, 0.03], notch: 0, notchDb: 0 },
-      { dl: 0.2011, dr: 0.2014, gl: [0.03 * i, 0.05, 0.02], gr: [0.02, 0.06, 0.03], notch: 0, notchDb: 0 },
-    ],
-  }))
+  // Задержки целые: сверяются деление на полосы, усиления и вырез. Дробное чтение и
+  // движение в C нарочно другие (точнее и плавнее), их проверяет test_physics.c
+  const taps = [
+    { id: 'direct', direct: true, dl: 773 / FS, dr: 763 / FS, gl: [0.14, 0.10, 0.04], gr: [0.16, 0.15, 0.13], notch: 7466, notchDb: -13 },
+    { id: 'a', dl: 1565 / FS, dr: 1555 / FS, gl: [0.07, 0.05, 0.02], gr: [0.08, 0.06, 0.03], notch: 0, notchDb: 0 },
+    { id: 'b', dl: 9653 / FS, dr: 9667 / FS, gl: [0.03, 0.05, 0.02], gr: [0.02, 0.06, 0.03], notch: 0, notchDb: 0 },
+  ]
   const pick = []
   for (let b = 0; b < 150; b++) {
-    const s = steps.find((q) => q.at === b)
-    if (s) p.port.onmessage({ data: { type: 'taps', taps: s.taps, send: 0, doppler: true } })
+    if (!b) p.port.onmessage({ data: { type: 'taps', taps, send: 0, doppler: true } })
     const x = Float32Array.from({ length: BLOCK }, () => rnd() * 2 - 1)
     const o = [[new Float32Array(BLOCK), new Float32Array(BLOCK)], [new Float32Array(BLOCK)]]
     p.process([[x]], o)
     pick.push(o[0][0][b % BLOCK], o[0][1][b % BLOCK], o[0][0][(b * 31 + 64) % BLOCK], o[0][1][(b * 31 + 64) % BLOCK])
   }
-  out.push(`static const struct { int at; double taps[3][10]; } g_spat_steps[] = {${steps.map((s) =>
-    `{${s.at},{${s.taps.map((t) => arr([t.dl, t.dr, ...t.gl, ...t.gr, t.notch, t.notchDb])).join(',')}}}`).join(',\n')}};`)
+  out.push(`static const double g_spat_taps[3][10] = {${taps.map((t) => arr([t.dl, t.dr, ...t.gl, ...t.gr, t.notch, t.notchDb])).join(',\n')}};`)
   out.push(`static const double g_spat[] = ${arr(pick)};`)
 }
 {

@@ -75,6 +75,12 @@ typedef struct d3s_node {
   int32_t count;                 /* 0 — внутренний узел, левый потомок следом */
 } d3s_node;
 
+/*
+ * Дерево ящиков: bounds — по 6 чисел (min, max) на элемент, nodes — место под
+ * 2n узлов, order — перестановка элементов. Возвращает число узлов.
+ */
+int d3s_bvh_build(const float *bounds, int n, d3s_node *nodes, int *order);
+
 typedef struct d3s_mesh {
   d3s_atomic_int refs;
   int count, node_count;
@@ -92,7 +98,8 @@ void d3s_mesh_release(d3s_mesh *m);
 
 typedef struct d3s_solid {
   d3s_shape shape;
-  int id;
+  int id;                        /* номер, который знает игра */
+  int group;
   int surf;
   double center[3], half[3];
   double rot[9];                 /* по строкам: мир = R · локальные */
@@ -105,12 +112,16 @@ typedef struct d3s_opening { double center[3], u[3], v[3]; } d3s_opening;
 /* Неизменяемая сцена: её одновременно читают игровой и рабочие потоки. */
 typedef struct d3s_snapshot {
   d3s_atomic_int refs;
+  int structure;                 /* у снимков с одним номером различаются только предметы */
   int has_room;
   double hx, hz, h;
   int walls, floor, ceiling;
   d3s_mesh *mesh;
-  d3s_solid *solids;
+  d3s_solid *solids;             /* в порядке обхода дерева */
   int solid_count;
+  d3s_node *tree;
+  int *solid_of;                 /* номер у игры → индекс в solids или -1 */
+  int id_count;
   d3s_opening *openings;
   int opening_count;
   d3s_surface *surfaces;
@@ -127,45 +138,85 @@ typedef struct d3s_hit {
   double t, n[3];
   int surf;
   int solid;                     /* индекс в solids или -1 */
+  int back;                      /* только сетка: луч пришёл с изнанки */
 } d3s_hit;
 
-int d3s_trace(const d3s_snapshot *s, const double o[3], const double d[3], d3s_hit *hit);
+/*
+ * Предметы, прозрачные для пары «источник — слушатель»: их собственные тела
+ * (по группе) и те, внутри которых они стоят. Сплошной ящик вокруг источника —
+ * почти всегда его же коллайдер, а не футляр.
+ */
+#define D3S_SKIP_MAX 8
+typedef struct d3s_ignore { int group[2]; int skip[D3S_SKIP_MAX]; int count; } d3s_ignore;
+void d3s_ignore_init(d3s_ignore *g, const d3s_snapshot *s, const double S[3], const double L[3], int group_s, int group_l);
+
+/* Во всех запросах g == NULL — учитывать все предметы. */
+int d3s_trace(const d3s_snapshot *s, const d3s_ignore *g, const double o[3], const double d[3], d3s_hit *hit);
 int d3s_mesh_trace(const d3s_mesh *m, const double o[3], const double d[3], double tmax, d3s_hit *hit);
-/* except — индекс предмета, который не считается преградой, или -1 */
-int d3s_occluded(const d3s_snapshot *s, const double a[3], const double b[3], int except);
-int d3s_mesh_blocks(const d3s_snapshot *s, const double a[3], const double b[3]);
-/* Списки преград на отрезке; возвращают число записанных индексов (без повторов). */
-int d3s_blocking_solids(const d3s_snapshot *s, const double a[3], const double b[3], int *out, int cap);
-int d3s_blocking_surfaces(const d3s_snapshot *s, const double a[3], const double b[3], int *out, int cap);
+int d3s_mesh_blocked(const d3s_mesh *m, const double o[3], const double d[3], double limit);
+int d3s_occluded(const d3s_snapshot *s, const d3s_ignore *g, const double a[3], const double b[3]);
+/* Закрыт ли отрезок стенами — комнатой или сеткой, без предметов. */
+int d3s_walls_block(const d3s_snapshot *s, const double a[3], const double b[3]);
+/*
+ * Поверхности всех преград на отрезке, каждая столько раз, сколько стен
+ * пройдено. Нормали сетки смотрят в воздух: по ним вход в стену отличается от
+ * выхода, и стена с двумя сторонами считается одной.
+ */
+#define D3S_MAX_WALLS 32
+int d3s_mesh_crossings(const d3s_mesh *m, const double o[3], const double d[3], double limit, int *out, int cap);
+int d3s_wall_surfaces(const d3s_snapshot *s, const double a[3], const double b[3], int *out, int cap);
+int d3s_solid_surfaces(const d3s_snapshot *s, const d3s_ignore *g, const double a[3], const double b[3], int *out, int cap);
+/* Точка, утопленная в стену или пол не глубже 30 см, выносится на поверхность. */
+void d3s_unbury(const d3s_snapshot *s, const double p[3], double out[3]);
 
 /* ---------------- преграды и пути ---------------- */
 
 double d3s_maekawa(double delta, double hz, double c);
 
+/* Место, где звук огибает преграду или проходит в проём. */
+typedef struct d3s_bend { double p[3]; double loss[D3S_BANDS]; } d3s_bend;
+#define D3S_MAX_BENDS 6
+/* Поиск обходов: до сотен лучей, поэтому движок помнит найденное. */
+int d3s_find_bends(const d3s_snapshot *s, const d3s_ignore *g, const double S[3], const double L[3], d3s_bend out[D3S_MAX_BENDS]);
+
 typedef struct d3s_occlusion {
-  double gain[D3S_BANDS];
-  double extra_delay;
+  /* амплитуды относительно свободного звука на том же расстоянии */
+  double through[D3S_BANDS];     /* сквозь преграды, по прямой */
+  double around[D3S_BANDS];      /* в обход, с учётом лишнего пути */
+  double around_dir[3];          /* откуда приходит обход; короче единицы, если с разных сторон */
+  double around_dist, emit[3];   /* длина самого громкого обхода и куда ему излучать */
   double loss_db;
-  int blocked;
-  int detours;
+  int blocked, detours;
 } d3s_occlusion;
 
-void d3s_direct_occlusion(const d3s_snapshot *s, const double S[3], const double L[3],
-                          double c, d3s_occlusion *out);
+int d3s_is_blocked(const d3s_snapshot *s, const d3s_ignore *g, const double S[3], const double L[3]);
+void d3s_occlude(const d3s_snapshot *s, const d3s_ignore *g, const d3s_air *air, const double S[3], const double L[3],
+                 double min_dist, const d3s_bend *bends, int count, d3s_occlusion *out);
 
-#define D3S_MAX_PATHS 31         /* прямой + 6 + 24 */
+/* Номера путей голоса постоянны: по ним спатиализатор узнаёт путь от кадра к кадру. */
+#define D3S_TAP_DIRECT 0
+#define D3S_TAP_AROUND 1
+#define D3S_TAP_IMAGE 2          /* 2..25 — зеркальные отражения */
+#define D3S_IMAGES 24
+#define D3S_TAPS (D3S_TAP_IMAGE + D3S_IMAGES)
 
 typedef struct d3s_path {
-  int id;                        /* 0 — прямой, 1..30 — зеркальный источник */
+  int id;
   double dist, delay;
   double dir[3];                 /* от слушателя к источнику */
+  double emit[3];                /* куда звук вышел из источника */
   double bands[D3S_BANDS];
 } d3s_path;
 
-void d3s_direct_path(const d3s_snapshot *s, const d3s_air *air, const double S[3], const double L[3],
-                     double min_dist, d3s_path *out, d3s_occlusion *occ);
-int d3s_image_paths(const d3s_snapshot *s, const d3s_air *air, const double S[3], const double L[3],
+/* Прямой путь и обход. Возвращает 1 или 2. */
+int d3s_direct_paths(const d3s_air *air, const double S[3], const double L[3], double min_dist, const d3s_occlusion *occ, d3s_path out[2]);
+/* Отражения от стен комнаты: 6 первого порядка и 18 второго. */
+int d3s_image_paths(const d3s_snapshot *s, const d3s_ignore *g, const d3s_air *air, const double S[3], const double L[3],
                     double min_dist, int order, d3s_path *out);
+
+/* Направленность источника: амплитуда по полосам в сторону emit. */
+void d3s_directivity(d3s_directivity_kind kind, const double forward[3], const double emit[3], double out[D3S_BANDS]);
+double d3s_directivity_field(d3s_directivity_kind kind);   /* средняя по сфере — для поля */
 
 /* Базис головы: строки right, up, back. */
 typedef struct d3s_head { double pos[3]; double basis[9]; double radius; } d3s_head;
@@ -180,7 +231,7 @@ typedef struct d3s_tap {
 
 /* 0 — путь неслышим и отвод не нужен */
 int d3s_binaural_tap(const d3s_path *p, const d3s_head *h, double c, d3s_tap *out);
-double d3s_woodworth(double x, double y, double z, double radius, double c);  /* ITD, с; + справа */
+double d3s_woodworth(double x, double radius, double c);   /* ITD, с; x — косинус угла к оси ушей, + справа */
 
 /* ---------------- поле ---------------- */
 
@@ -209,8 +260,8 @@ typedef struct d3s_field {
 
 d3s_sim_params d3s_sim_defaults(void);
 /* cancel (может быть NULL): ненулевое значение прерывает расчёт */
-d3s_result d3s_simulate(const d3s_snapshot *s, const double S[3], const double L[3], const d3s_air *air,
-                        const d3s_sim_params *p, const d3s_atomic_int *cancel, d3s_field *out);
+d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double S[3], const double L[3],
+                        const d3s_air *air, const d3s_sim_params *p, const d3s_atomic_int *cancel, d3s_field *out);
 void d3s_field_free(d3s_field *f);
 
 typedef struct d3s_ir { float *left, *right; int length; int empty; float peak; } d3s_ir;

@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 #define D3S_VERSION_MAJOR 0
-#define D3S_VERSION_MINOR 1
+#define D3S_VERSION_MINOR 2
 #define D3S_VERSION_PATCH 0
 
 /* Октавные полосы: 125, 250, 500, 1000, 2000, 4000, 8000 Гц. */
@@ -55,6 +55,15 @@ typedef enum d3s_result {
 
 D3S_API const char *d3s_result_string(d3s_result r);
 D3S_API const char *d3s_version(void);
+
+/*
+ * Своя память вместо malloc и free. Вызвать до всех остальных функций; NULL
+ * возвращает стандартную. Функции зовут и рабочие потоки, поэтому они обязаны
+ * быть потокобезопасными; выравнивание — 16 байт.
+ */
+typedef void *(*d3s_alloc_fn)(size_t size, void *user);
+typedef void (*d3s_free_fn)(void *p, void *user);
+D3S_API void d3s_set_allocator(d3s_alloc_fn alloc, d3s_free_fn release, void *user);
 
 /* Повороты Эйлера в градусах, порядок YXZ (как у объектов песочницы). */
 D3S_API d3s_quat d3s_quat_from_euler(float x_deg, float y_deg, float z_deg);
@@ -125,6 +134,8 @@ typedef struct d3s_object {
   d3s_quat rotation;     /* нулевой кватернион считается единичным */
   d3s_vec3 size;
   int material;
+  int group;             /* 0 — сам по себе. Части одного тела — в одной группе:
+                            голос с той же группой своё тело не заслоняет */
 } d3s_object;
 
 /* Комната-коробка: центр пола в начале координат. */
@@ -133,7 +144,10 @@ typedef struct d3s_room {
   int walls, floor, ceiling;    /* материалы */
 } d3s_room;
 
-/* Треугольники уровня. Данные копируются. */
+/*
+ * Треугольники уровня. Данные копируются. Нормали (обход против часовой
+ * стрелки) смотрят в воздух: по ним считаются стены на пути звука.
+ */
 typedef struct d3s_mesh_desc {
   const float *positions;       /* x,y,z */
   uint32_t vertex_count;
@@ -206,7 +220,10 @@ typedef enum d3s_reverb_mode {
 typedef struct d3s_config {
   uint32_t sample_rate;       /* 48000 */
   uint32_t block_size;        /* 256; степень двойки, 64..1024 */
-  uint32_t max_voices;        /* 64 */
+  uint32_t max_voices;        /* 256: сколько звуков можно запустить сразу */
+  uint32_t active_voices;     /* 64: сколько самых важных из них считается
+                                 полностью. Остальные идут молча и вступают с
+                                 нужного места, когда становятся слышнее */
   uint32_t reflection_voices; /* 16: сколько самых громких голосов получают
                                  точные ранние отражения (только в комнате) */
   uint32_t reflection_order;  /* 2: порядок зеркальных отражений, 0..2 */
@@ -225,7 +242,7 @@ typedef struct d3s_config {
 
   float head_radius;          /* 0.0875 м */
   float min_distance;         /* 0.3 м: ближе громкость не растёт */
-  int doppler;                /* 1 */
+  int doppler;                /* 1; на ходу — d3s_engine_set_propagation */
 } d3s_config;
 
 D3S_API d3s_config d3s_config_default(void);
@@ -237,12 +254,15 @@ D3S_API void d3s_engine_destroy(d3s_engine *e);
 
 /*
  * Звуковой поток: заполнить out чередующимся стерео, frames кадров (любое число).
+ * out == NULL — прокрутить время без звука: голоса идут и кончаются в те же
+ * моменты, но почти ничего не считается. Для игры без звукового устройства.
  */
 D3S_API void d3s_engine_render(d3s_engine *e, float *out, uint32_t frames);
 
 /*
  * Игровой поток, раз в кадр: пути звука, преграды, запуск голосов и расчётов.
- * Новые голоса начинают звучать после ближайшего update.
+ * Новые голоса начинают звучать после ближайшего update — все сразу, с одного
+ * отсчёта, так что слои одного выстрела не разъедутся.
  */
 D3S_API void d3s_engine_update(d3s_engine *e, float dt);
 
@@ -262,6 +282,19 @@ D3S_API void d3s_engine_set_master(d3s_engine *e, float gain);
 /* Баланс слоёв; 1.0 — физический уровень. */
 D3S_API void d3s_engine_set_mix(d3s_engine *e, float direct, float reflections, float reverb);
 D3S_API void d3s_engine_set_reverb(d3s_engine *e, d3s_reverb_mode mode);
+/*
+ * delay — звук летит от источника со скоростью звука (0 — слышен сразу);
+ * doppler — движение меняет высоту тона. Без delay нет и доплера.
+ */
+D3S_API void d3s_engine_set_propagation(d3s_engine *e, int delay, int doppler);
+/* Тело слушателя: предметы этой группы его не заслоняют. 0 — нет. */
+D3S_API void d3s_engine_set_listener_group(d3s_engine *e, int group);
+
+/* Шины: общая громкость и пауза для музыки, речи, эффектов. */
+#define D3S_BUSES 16
+D3S_API void d3s_engine_set_bus_gain(d3s_engine *e, int bus, float gain);
+/* Голоса шины замирают вместе со звуком в пути и продолжают с того же места. */
+D3S_API void d3s_engine_set_bus_paused(d3s_engine *e, int bus, int paused);
 
 /* ---------------- голоса ---------------- */
 
@@ -273,32 +306,70 @@ typedef uint32_t d3s_voice;     /* 0 — нет голоса; старые id б
  */
 typedef uint32_t (*d3s_stream_fn)(void *user, float *out, uint32_t frames);
 
+typedef enum d3s_directivity_kind {
+  D3S_OMNI = 0,                 /* во все стороны */
+  D3S_CARDIOID,                 /* голос, динамик: вперёд громче, сзади глуше */
+  D3S_BEAM                      /* рупор: узкий луч */
+} d3s_directivity_kind;
+
+/* Начинайте с d3s_voice_params_default(). */
 typedef struct d3s_voice_params {
   d3s_sound *sound;             /* либо sound, либо stream */
-  d3s_stream_fn stream;         /* частота — как у движка */
+  d3s_stream_fn stream;
   void *stream_user;
   uint32_t stream_channels;     /* 1 или 2 */
+  uint32_t stream_rate;         /* 0 — как у движка */
 
   d3s_vec3 position;
   float gain;                   /* 1 */
-  float pitch;                  /* 1; не действует на stream */
+  float pitch;                  /* 1; от 0.01 до 16 */
   float reverb;                 /* 1: посыл этого голоса в поле */
   int loop;
   int flat;                     /* 1 — без пространства: музыка, интерфейс */
+
+  float min_distance;           /* 0 — из настроек движка: ближе громкость не растёт */
+  float max_distance;           /* 0 — без предела; иначе последние 20% пути сводят звук к нулю */
+  d3s_directivity_kind directivity;
+  d3s_vec3 forward;             /* куда направлен источник */
+  int group;                    /* группа предметов — собственное тело источника; 0 — нет */
+  int bus;                      /* 0..D3S_BUSES-1 */
+  int priority;                 /* 128; 0..255, больше — важнее */
+  uint64_t user;                /* вернётся в d3s_event */
 } d3s_voice_params;
 
 D3S_API d3s_voice_params d3s_voice_params_default(void);
 
-/* 0 — нет свободных голосов или неверные параметры. */
+/*
+ * 0 — неверные параметры или все голоса заняты более важными. Когда мест нет,
+ * уступает самый тихий из наименее важных, если новый важен не меньше.
+ */
 D3S_API d3s_voice d3s_voice_play(d3s_engine *e, const d3s_voice_params *p);
 /* Источник замолкает, но звук, который уже в пути, долетает. */
 D3S_API void d3s_voice_stop(d3s_engine *e, d3s_voice v);
+/* Свести к нулю у самых ушей за seconds — вместе со звуком в пути. */
+D3S_API void d3s_voice_fade_out(d3s_engine *e, d3s_voice v, float seconds);
 D3S_API void d3s_voice_set_position(d3s_engine *e, d3s_voice v, d3s_vec3 position);
 D3S_API void d3s_voice_set_gain(d3s_engine *e, d3s_voice v, float gain);
 D3S_API void d3s_voice_set_pitch(d3s_engine *e, d3s_voice v, float pitch);
+D3S_API void d3s_voice_set_reverb(d3s_engine *e, d3s_voice v, float reverb);
+D3S_API void d3s_voice_set_direction(d3s_engine *e, d3s_voice v, d3s_vec3 forward);
+D3S_API void d3s_voice_set_distances(d3s_engine *e, d3s_voice v, float min_distance, float max_distance);
+D3S_API void d3s_voice_set_priority(d3s_engine *e, d3s_voice v, int priority);
 D3S_API void d3s_voice_set_paused(d3s_engine *e, d3s_voice v, int paused);
 /* 1, пока источник сам издаёт звук (без хвоста). */
 D3S_API int d3s_voice_is_playing(const d3s_engine *e, d3s_voice v);
+
+typedef enum d3s_end_reason {
+  D3S_END_FINISHED = 0,         /* доиграл сам */
+  D3S_END_STOPPED,              /* остановлен игрой */
+  D3S_END_STOLEN                /* уступил место другому */
+} d3s_end_reason;
+typedef struct d3s_event { d3s_voice voice; d3s_end_reason reason; uint64_t user; } d3s_event;
+/*
+ * Ровно одно событие на голос, когда отзвучало всё, кроме реверберации.
+ * Возвращает 1, пока события есть. Появляются в d3s_engine_update.
+ */
+D3S_API int d3s_engine_poll_event(d3s_engine *e, d3s_event *out);
 
 typedef struct d3s_voice_info {
   float distance;               /* м */
@@ -307,12 +378,15 @@ typedef struct d3s_voice_info {
   float occlusion_db;           /* средние потери на преградах */
   int paths;                    /* прямой + отражения */
   int field_slot;               /* -1 — поле ещё не посчитано */
+  int active;                   /* 1 — считается полностью, 0 — идёт молча */
+  double played;                /* с, сколько исходного звука уже прочитано */
 } d3s_voice_info;
 
 D3S_API d3s_result d3s_voice_get_info(const d3s_engine *e, d3s_voice v, d3s_voice_info *info);
 
 typedef struct d3s_stats {
   uint32_t voices;              /* занятые голоса, включая долетающие */
+  uint32_t active_voices;       /* из них считаются полностью */
   uint32_t field_slots;         /* слоты с готовым полем */
   uint32_t sims_done;
   uint32_t sims_running;

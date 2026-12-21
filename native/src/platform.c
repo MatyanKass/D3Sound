@@ -2,6 +2,41 @@
 #  define _GNU_SOURCE
 #endif
 #include "platform.h"
+#include "d3sound/d3sound.h"
+#include <stdlib.h>
+#include <string.h>
+
+static void *default_alloc(size_t size, void *user) { (void)user; return malloc(size); }
+static void default_free(void *p, void *user) { (void)user; free(p); }
+static d3s_alloc_fn alloc_fn = default_alloc;
+static d3s_free_fn free_fn = default_free;
+static void *alloc_user;
+
+void d3s_set_allocator(d3s_alloc_fn alloc, d3s_free_fn release, void *user) {
+  const int own = alloc && release;
+  alloc_fn = own ? alloc : default_alloc;
+  free_fn = own ? release : default_free;
+  alloc_user = own ? user : NULL;
+}
+
+void *d3s_alloc(size_t size) { return alloc_fn(size, alloc_user); }
+void d3s_free(void *p) { if (p) free_fn(p, alloc_user); }
+
+void *d3s_calloc(size_t count, size_t size) {
+  void *p;
+  if (size && count > SIZE_MAX / size) return NULL;
+  p = d3s_alloc(count * size);
+  if (p) memset(p, 0, count * size);
+  return p;
+}
+
+void *d3s_grow(void *p, size_t old_size, size_t size) {
+  void *n = d3s_alloc(size);
+  if (!n) return NULL;
+  if (p) memcpy(n, p, old_size < size ? old_size : size);
+  d3s_free(p);
+  return n;
+}
 
 #if defined(_WIN32)
 
