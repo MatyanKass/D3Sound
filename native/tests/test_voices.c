@@ -269,6 +269,93 @@ static void test_dry(void) {
   for (i = 0; i < 6; i++) CHECK(end[0][i] > 0 && end[0][i] == end[1][i], "голос %d: конец на кадре %d, без звука %d", i, end[0][i], end[1][i]);
 }
 
+/* Третья разность: на гладком тоне мала, на щелчке подскакивает. */
+static double edge(const float *x, int n) {
+  double most = 0;
+  int i;
+  for (i = 3; i < n; i++) most = fmax(most, fabs(x[2 * i] - 3.0 * x[2 * i - 2] + 3.0 * x[2 * i - 4] - x[2 * i - 6]));
+  return most;
+}
+
+/* Звук, который кончился, места не занимает, даже если update ещё не было. */
+static void test_finished_place(void) {
+  d3s_engine *e = make(2, 2);
+  d3s_sound *hum = tone_at(200, 4800, FS, 1), *shot = tone_at(900, 200, FS, 1);
+  d3s_voice_params p = at(hum, -20, 1);
+  static float buf[STEP * 2];
+  d3s_voice ambient, a;
+  int i;
+  p.gain = 0.1f;
+  ambient = d3s_voice_play(e, &p);
+  p = at(shot, -1, 0);
+  a = d3s_voice_play(e, &p);
+  d3s_engine_update(e, 1.0f / 60);
+  for (i = 0; i < 30 && d3s_voice_is_playing(e, a); i++) d3s_engine_render(e, buf, STEP);
+  for (i = 0; i < 10; i++) d3s_engine_render(e, buf, STEP);
+  CHECK(d3s_voice_play(e, &p), "место есть");
+  run(e, 5, NULL);
+  CHECK(d3s_voice_is_playing(e, ambient), "живой звук не вытеснен отзвучавшим");
+  d3s_sound_destroy(hum);
+  d3s_sound_destroy(shot);
+  d3s_engine_destroy(e);
+}
+
+/* За паузу слушатель подошёл: звук продолжается с того же тона, а не съезжает к нему. */
+static void test_resume(void) {
+  d3s_engine *e = make(2, 2);
+  d3s_sound *s = tone_at(1000, 48000, FS, 1);
+  d3s_voice_params p = at(s, -20, 1);
+  static float buf[STEP * 2];
+  d3s_voice id = d3s_voice_play(e, &p);
+  int f, i, crossings = 0;
+  run(e, 20, NULL);
+  d3s_voice_set_paused(e, id, 1);
+  for (f = 0; f < 120; f++) { d3s_engine_set_listener(e, v3(0, 0, -f / 12.0), AHEAD, UP); run(e, 1, NULL); }
+  d3s_voice_set_paused(e, id, 0);
+  run(e, 1, NULL);
+  for (f = 0; f < 6; f++) {
+    d3s_engine_update(e, 1.0f / 60);
+    d3s_engine_render(e, buf, STEP);
+    for (i = 1; i < STEP; i++) crossings += buf[2 * i] > 0 && buf[2 * i - 2] <= 0;
+  }
+  CHECK(abs(crossings - 100) <= 2, "после паузы 1000 Гц слышны как %d", crossings * 10);
+  d3s_sound_destroy(s);
+  d3s_engine_destroy(e);
+}
+
+/* Хвост зала не ждёт, пока вернётся звуковое устройство: он тот же, что у движка, который звучал. */
+static void test_tail_while_dry(void) {
+  int mode, k, i;
+  for (mode = D3S_REVERB_FDN; mode <= D3S_REVERB_CONVOLUTION; mode++) {
+    double wet = 0, late[2];
+    for (k = 0; k < 2; k++) {
+      d3s_config c = d3s_config_default();
+      d3s_engine *e = NULL;
+      d3s_scene *s = d3s_scene_create();
+      d3s_room r = {20, 30, 10, D3S_MAT_CONCRETE, D3S_MAT_CONCRETE, D3S_MAT_CONCRETE};
+      d3s_sound *x = tone_at(500, 24000, FS, 1);
+      d3s_voice_params p = at(x, -2, 0);
+      static float buf[STEP * 2];
+      c.worker_threads = 0; c.sim_budget_ms = 0; c.sim_rays = 64; c.max_voices = 4;
+      d3s_scene_set_room(s, &r);
+      CHECK(d3s_engine_create(&c, &e) == D3S_OK, "движок");
+      d3s_engine_set_scene(e, s);
+      d3s_engine_set_reverb(e, (d3s_reverb_mode)mode);
+      p.position.y = 1.5f;
+      d3s_engine_set_listener(e, v3(0, 1.5, 0), AHEAD, UP);
+      d3s_voice_play(e, &p);
+      wet = run(e, 40, NULL);
+      for (i = 0; i < 45; i++) { d3s_engine_update(e, 1.0f / 60); d3s_engine_render(e, k ? NULL : buf, STEP); }
+      late[k] = run(e, 20, NULL);
+      d3s_sound_destroy(x);
+      d3s_scene_destroy(s);
+      d3s_engine_destroy(e);
+    }
+    CHECK(wet > 1 && late[0] > 0 && late[0] < 0.5 * wet && fabs(db(late[1], late[0])) < 0.5, "режим %d: хвост через 0.75 с %.1f дБ, без устройства %.1f дБ", mode,
+          db(late[0], wet), db(late[1], wet));
+  }
+}
+
 typedef struct { double phase, step; int left, channels; } source;
 static uint32_t pull(void *user, float *out, uint32_t frames) {
   source *s = (source *)user;
@@ -279,6 +366,29 @@ static uint32_t pull(void *user, float *out, uint32_t frames) {
     s->phase += s->step;
   }
   return i;
+}
+
+/* Высоту потока меняют на ходу: без щелчка. */
+static void test_stream_bend(void) {
+  static float buf[4 * STEP * 2];
+  int flat;
+  for (flat = 0; flat < 2; flat++) {
+    d3s_engine *e = make(2, 2);
+    d3s_voice_params q = at(NULL, -2, 0);
+    d3s_voice id;
+    source src;
+    double calm;
+    src.phase = 0; src.step = 2 * 3.14159265358979 * 500 / FS; src.left = FS; src.channels = 1 + flat;
+    q.stream = pull; q.stream_user = &src; q.stream_channels = (uint32_t)src.channels; q.flat = flat;
+    id = d3s_voice_play(e, &q);
+    run(e, 6, NULL);
+    run(e, 4, buf);
+    calm = edge(buf, 4 * STEP);
+    d3s_voice_set_pitch(e, id, 1.02f);
+    run(e, 4, buf);
+    CHECK(edge(buf, 4 * STEP) < 1.5 * calm, "щелчок при смене высоты: %.2g против %.2g", edge(buf, 4 * STEP), calm);
+    d3s_engine_destroy(e);
+  }
 }
 
 /* Поток другой частоты и высоты звучит как такой же звук из памяти. */
@@ -518,7 +628,7 @@ static void test_memory(void) {
     d3s_engine_get_stats(e, &st);
     CHECK(st.field_slots == c.field_slots, "занято полей %u из %u", st.field_slots, c.field_slots);
     printf("  память: 64 голоса, 8 полей — %.1f МБ, пик %.1f МБ\n", d3s_load(&mem.bytes) / 1048576.0, d3s_load(&mem.peak) / 1048576.0);
-    CHECK(d3s_load(&mem.peak) < 40 << 20, "память %.1f МБ", d3s_load(&mem.peak) / 1048576.0);
+    CHECK(d3s_load(&mem.peak) < 48 << 20, "память %.1f МБ", d3s_load(&mem.peak) / 1048576.0);
     d3s_sound_destroy(x);
     d3s_scene_destroy(s);
     d3s_engine_destroy(e);
@@ -547,6 +657,10 @@ int main(void) {
   test_sleeping();
   test_dry();
   test_streams();
+  test_stream_bend();
+  test_finished_place();
+  test_resume();
+  test_tail_while_dry();
   test_reach();
   test_groups();
   test_propagation();

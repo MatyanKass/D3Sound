@@ -14,6 +14,7 @@
 #define MAGIC 0x44334852u          /* "D3HR" */
 #define RAW_RATE 48000
 #define GRID 8                     /* клеток на сторону грани куба: откуда начинать поиск */
+#define MAX_EAR_DELAY 0.0012       /* с от середины: у настоящих голов до 0.5 мс */
 #define SAME 1e-8                  /* квадрат расстояния: одно и то же направление */
 
 typedef struct triangle {
@@ -178,7 +179,7 @@ static int build_triangles(d3s_hrtf *h) {
   for (i = 0; i < n; i++) {
     for (k = 0; k < 3; k++) {
       noise = noise * 1664525u + 1013904223u;
-      q[i][k] = h->at[i][k] + 1e-5 * (noise / 4294967296.0 - 0.5);
+      q[i][k] = h->at[i][k] + 1e-7 * (noise / 4294967296.0 - 0.5);
     }
   }
   h->triangles = build_hull(q, n, faces, max_faces, edge);
@@ -237,10 +238,38 @@ typedef struct lab {
   int *order;                      /* где в выходе БПФ лежит частота k */
   float *re, *im, *raw;            /* raw с запасом нулей для ресемплера */
   double *phase;
+  float *low;                      /* фильтр прореживания, если движок медленнее 48 кГц */
   int raw_size;                    /* отсчётов отклика на частоте движка */
   double power[D3S_BANDS];         /* средняя по набору мощность в октавах */
   long octave[D3S_BANDS];
 } lab;
+
+#define LOW_HALF 32                /* отсчётов движка по обе стороны фильтра */
+#define LOW_STEPS 128              /* точек таблицы на исходный отсчёт */
+
+/* Фильтр для частот ниже исходной: всё выше новой половины частоты убирается до прореживания. */
+static float *make_low(double step) {
+  const int half = (int)(LOW_HALF * step), n = half * LOW_STEPS;
+  float *t = (float *)d3s_alloc((size_t)(n + 2) * sizeof(float));
+  int i;
+  for (i = 0; t && i < n + 2; i++) {
+    const double x = (double)i / LOW_STEPS, u = x / half, y = D3S_PI * x * 0.94 / step;
+    const double w = u < 1 ? 0.42 + 0.5 * cos(D3S_PI * u) + 0.08 * cos(2 * D3S_PI * u) : 0;
+    t[i] = (float)((i ? sin(y) / y : 1) * 0.94 * w);
+  }
+  return t;
+}
+
+static float narrow(const float *low, int half, const float *x, int n, double at) {
+  double sum = 0;
+  int i;
+  for (i = D3S_MAX(0, (int)at - half); i < n && i <= at + half; i++) {
+    const double p = fabs(at - i) * LOW_STEPS;
+    const int k = (int)p;
+    if (k < half * LOW_STEPS) sum += x[i] * (low[k] + (p - k) * (low[k + 1] - low[k]));
+  }
+  return (float)sum;
+}
 
 /* raw → минимально-фазовый отклик out[taps]; возвращает сдвиг в отсчётах. */
 static double split_response(lab *b, double fs, float *out, int taps) {
@@ -349,9 +378,10 @@ d3s_result d3s_hrtf_create(const void *data, size_t size, uint32_t sample_rate, 
   b.order = (int *)d3s_alloc((size_t)n * sizeof(int));
   b.re = (float *)d3s_alloc((size_t)n * sizeof(float));
   b.im = (float *)d3s_alloc((size_t)n * sizeof(float));
+  if (sample_rate < RAW_RATE) b.low = make_low(RAW_RATE / h->fs);
   b.phase = (double *)d3s_alloc((size_t)n * sizeof(double));
   b.raw = (float *)d3s_alloc((size_t)b.raw_size * sizeof(float));
-  if (!d3s_fft_init(&b.fft, n) || !h->at || !h->delay || !h->response || !b.order || !b.re || !b.im || !b.phase || !b.raw) {
+  if (!d3s_fft_init(&b.fft, n) || !h->at || !h->delay || !h->response || !b.order || !b.re || !b.im || !b.phase || (sample_rate < RAW_RATE && !b.low) || !b.raw) {
     result = D3S_ERR_MEMORY;
     goto fail;
   }
@@ -391,6 +421,7 @@ d3s_result d3s_hrtf_create(const void *data, size_t size, uint32_t sample_rate, 
         const double at = k * step;
         const int whole = (int)at;
         if (sample_rate == RAW_RATE) b.raw[k] = k < raw_taps ? line[D3S_SINC_TAPS + k] : 0;
+        else if (step > 1) b.raw[k] = narrow(b.low, (int)(LOW_HALF * step), line + D3S_SINC_TAPS, raw_taps, at);
         else b.raw[k] = whole > raw_taps + 15 ? 0 : (float)step * d3s_sinc_read(line + D3S_SINC_TAPS + whole - 15, at - whole, 1);
       }
       h->delay[2 * h->count + e] = (float)(split_response(&b, h->fs, h->response + (size_t)(2 * h->count + e) * (size_t)h->taps, h->taps) / h->fs);
@@ -414,7 +445,9 @@ d3s_result d3s_hrtf_create(const void *data, size_t size, uint32_t sample_rate, 
   }
   gain = (float)exp((sphere - bank) / 2 / bands);
   for (i = 0; i < h->count * 2 * h->taps; i++) h->response[i] *= gain;
-  for (i = 0; i < h->count * 2; i++) h->delay[i] -= (float)(mean / (2 * h->count));
+  for (i = 0; i < h->count * 2; i++) {
+    h->delay[i] = (float)d3s_clamp(h->delay[i] - mean / (2 * h->count), -MAX_EAR_DELAY, MAX_EAR_DELAY);
+  }
   *out = h;
   h = NULL;
   result = D3S_OK;
@@ -424,6 +457,7 @@ fail:
   d3s_free(b.order);
   d3s_free(b.re);
   d3s_free(b.im);
+  d3s_free(b.low);
   d3s_free(b.phase);
   d3s_free(b.raw);
   return result;

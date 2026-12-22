@@ -100,6 +100,7 @@ static void hear(d3s_hrtf *h, const double dir[3], float distance, float out[2][
   d3s_voice_params p = d3s_voice_params_default();
   d3s_sound *s = d3s_sound_create(&click, 1, 1, FS);
   d3s_engine *e = NULL;
+  const int skip = fabs(dir[0]) + fabs(dir[1]) + fabs(dir[2]) < 0.5 ? 0 : 60;    /* издалека звук ещё в пути */
   int i;
   c.worker_threads = 0;
   c.sim_budget_ms = 0;
@@ -114,7 +115,7 @@ static void hear(d3s_hrtf *h, const double dir[3], float distance, float out[2][
   d3s_voice_play(e, &p);
   d3s_engine_update(e, 1.0f / 60);
   d3s_engine_render(e, pcm, 2 * LEN);
-  for (i = 0; i < LEN; i++) { out[0][i] = pcm[2 * (i + 60)]; out[1][i] = pcm[2 * (i + 60) + 1]; }
+  for (i = 0; i < LEN; i++) { out[0][i] = pcm[2 * (i + skip)]; out[1][i] = pcm[2 * (i + skip) + 1]; }
   d3s_engine_destroy(e);
   d3s_sound_destroy(s);
 }
@@ -301,6 +302,117 @@ static void test_bad_input(void) {
   free(b);
 }
 
+static void write_number(uint8_t *p, float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  p[0] = (uint8_t)(u >> 24); p[1] = (uint8_t)(u >> 16); p[2] = (uint8_t)(u >> 8); p[3] = (uint8_t)u;
+}
+
+/* Свой набор: сетка направлений с полюсами; импульсы ушей на заданных местах. */
+static d3s_result grid(int step_az, int step_el, int left, int right, uint32_t rate, d3s_hrtf **out) {
+  const int n = 360 / step_az * (180 / step_el - 1) + 2, size = 2 + 2 * 256;
+  uint8_t *b = (uint8_t *)calloc(20 + (size_t)n * (size_t)size * 4, 1), *p;
+  d3s_result r;
+  int el, az, at = 0;
+  if (!b) return D3S_ERR_MEMORY;
+  memcpy(b, file, 12);
+  b[14] = 1;
+  b[18] = (uint8_t)(n >> 8);
+  b[19] = (uint8_t)n;
+  for (el = -90; el <= 90; el += step_el) for (az = 0; az < (abs(el) == 90 ? 1 : 360); az += step_az) {
+    const int swap = az > 180;
+    p = b + 20 + (size_t)at++ * (size_t)size * 4;
+    write_number(p, (float)az);
+    write_number(p + 4, (float)el);
+    write_number(p + 8 + (swap ? right : left) * 4, 1);
+    write_number(p + 8 + (256 + (swap ? left : right)) * 4, 1);
+  }
+  r = d3s_hrtf_create(b, 20 + (size_t)n * (size_t)size * 4, rate, out);
+  free(b);
+  return r;
+}
+
+/* Частые кольца у полюсов, нелепая разность хода, большая голова и быстрый поворот. */
+static void test_extremes(void) {
+  static float out[2 * 4096], x[4800];
+  int k, i;
+  for (i = 0; i < 4800; i++) x[i] = (float)(0.3 * sin(i * 0.05));
+  for (k = 0; k < 3; k++) {
+    const uint32_t rate = k == 1 ? 192000 : 96000;
+    const int fps = k == 1 ? 1000 : 500;
+    d3s_config c = d3s_config_default();
+    d3s_voice_params p = d3s_voice_params_default();
+    d3s_hrtf *h = NULL;
+    d3s_engine *e = NULL;
+    d3s_sound *s = d3s_sound_create(x, 4800, 1, rate);
+    c.sample_rate = rate;
+    c.worker_threads = 0;
+    c.field_slots = 0;
+    if (k == 2) c.head_radius = 1;
+    else CHECK(grid(k ? 5 : 3, k ? 15 : 5, 250, 5, rate, &h) == D3S_OK, "сетка %d", k);
+    CHECK(d3s_engine_create(&c, &e) == D3S_OK && d3s_engine_set_hrtf(e, h) == D3S_OK, "движок");
+    d3s_hrtf_destroy(h);
+    d3s_engine_set_reverb(e, D3S_REVERB_OFF);
+    p.sound = s;
+    p.loop = 1;
+    d3s_voice_play(e, &p);
+    for (i = 0; i < 400; i++) {
+      d3s_vec3 at = {0, 0, 0}, look = {0, 0, -1}, up = {0, 1, 0};
+      at.x = 200 - 165.0f * (float)i / (float)fps;
+      if (i / 9 & 1) look.z = 1;
+      d3s_engine_set_listener(e, at, look, up);
+      d3s_engine_update(e, 1.0f / (float)fps);
+      d3s_engine_render(e, out, rate / (uint32_t)fps);
+      CHECK(isfinite(out[0]) && fabsf(out[0]) < 0.9f, "отсчёт %g", out[0]);
+    }
+    d3s_engine_destroy(e);
+    d3s_sound_destroy(s);
+  }
+}
+
+/* Звук в самой голове (свой голос, своё оружие) ни с какой стороны; к уху сторона нарастает плавно. */
+static void test_inside_head(d3s_hrtf *h) {
+  static float got[2][LEN];
+  int k, e, i;
+  for (k = 0; k < 2; k++) {
+    double last = 0, most = 0, ahead = 0, mm;
+    for (mm = -5; mm <= 100; mm += 5) {        /* первым — звук прямо впереди */
+      const double at[3] = {mm < 0 ? 0 : mm / 1000, 0, mm < 0 ? -1 : 0};
+      double power[2] = {0, 0}, side;
+      hear(k ? h : NULL, at, 1, got);
+      for (e = 0; e < 2; e++) for (i = 0; i < LEN; i++) power[e] += got[e][i] * got[e][i];
+      side = 10 * log10(power[1] / power[0]);
+      if (mm < 0) ahead = side;
+      else if (mm < 1) CHECK(fabs(side - ahead) < 0.6,   /* сам импульс между отсчётами даёт ±0.25 */
+                              "в центре головы %.1f дБ между ушами, спереди %.1f", side, ahead);
+      else most = fmax(most, fabs(side - last));
+      last = side;
+    }
+    CHECK(last > 5 && most < 4, "голова %d: у уха %.1f дБ, наибольший шаг на 5 мм %.1f дБ", k, last, most);
+    printf("  голова %d: у уха %.1f дБ, наибольший шаг на 5 мм %.1f дБ\n", k, last, most);
+  }
+}
+
+/* Медленный движок слышит те же стороны: верх набора не заворачивается вниз. */
+static void test_slow_engine(d3s_hrtf *h) {
+  static const uint32_t rates[3] = {16000, 22050, 32000};
+  int k, i;
+  for (k = 0; k < 3; k++) {
+    d3s_hrtf *slow = NULL;
+    double worst = 0;
+    CHECK(d3s_hrtf_create(file, file_size, rates[k], &slow) == D3S_OK, "частота %u", rates[k]);
+    for (i = 0; slow && i < 200; i++) {
+      const double w = i * 0.1, tilt = i * 0.037, d[3] = {sin(w) * cos(tilt), sin(tilt), -cos(w) * cos(tilt)};
+      d3s_head_pick a, b;
+      d3s_hrtf_pick(h, d, &a);
+      d3s_hrtf_pick(slow, d, &b);
+      worst = fmax(worst, fabs((double)(a.delay[0] - a.delay[1]) - (b.delay[0] - b.delay[1])) * 1e6);
+    }
+    CHECK(worst < 50, "%u Гц: разность хода ушла на %.0f мкс", rates[k], worst);
+    d3s_hrtf_destroy(slow);
+  }
+}
+
 static int left_before_failure;
 static void *stingy(size_t size, void *user) { (void)user; return left_before_failure-- > 0 ? malloc(size) : NULL; }
 static void give_back(void *p, void *user) { (void)user; free(p); }
@@ -425,6 +537,9 @@ int main(void) {
   test_pool(h);
   test_threads(h);
   test_bad_input();
+  test_extremes();
+  test_inside_head(h);
+  test_slow_engine(h);
   test_no_memory();
   CHECK(d3s_engine_create(NULL, &e) == D3S_OK, "движок");
   for (i = 0; i < 3; i++) {

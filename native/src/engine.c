@@ -135,7 +135,7 @@ typedef struct voice {
   float level, field_level, fdn_level;   /* текущие усиления — для плавности */
   float ear, cut_gain, cut_step, cut_seen;   /* множители у самых ушей */
   double pitch, consumed;           /* consumed — кадров источника прочитано */
-  int audio_slot, asleep, drain;
+  int audio_slot, asleep, drain, held;
   float *stream;                    /* запас потокового источника для смены частоты */
   int stream_have, stream_end;
   d3s_spatializer spat;
@@ -746,6 +746,7 @@ d3s_voice d3s_voice_play(d3s_engine *e, const d3s_voice_params *p) {
   if (p->bus < 0 || p->bus >= D3S_BUSES || (unsigned)p->directivity > D3S_BEAM) return 0;
   for (i = 0; i < e->voice_count; i++) {
     voice *q = &e->voices[i];
+    if (d3s_load(&q->state) == VOICE_DONE) voice_finish(e, q);   /* отзвучал после последнего update */
     if (d3s_load(&q->state) == VOICE_FREE) { if (!v) v = q; continue; }
     if (q->leaving) continue;
     used++;
@@ -1502,12 +1503,14 @@ static int read_stream(d3s_engine *e, voice *v, double r0, double r1, float *a, 
   if (r0 == 1 && r1 == 1 && !v->stream_have) {                  /* частота та же: без запаса и задержки */
     float *x = a ? a : e->ear_l, *y = b ? b : e->ear_r;
     const int got = pull_stream(e, v, x, y, n);
+    /* высоту могут сменить на ходу: ресемплеру понадобится прошлое */
+    memcpy(lane[0], x + n - (half - 1), (size_t)(half - 1) * sizeof(float));
+    if (stereo) memcpy(lane[1], y + n - (half - 1), (size_t)(half - 1) * sizeof(float));
     if (a && !b && stereo) for (i = 0; i < n; i++) a[i] = 0.5f * (x[i] + y[i]);
     v->consumed += got;
     return got == n;
   }
-  if (!v->stream_have) {                                        /* тишина перед первым отсчётом */
-    memset(v->stream, 0, (size_t)STREAM_FRAMES * (stereo ? 2 : 1) * sizeof(float));
+  if (!v->stream_have) {                                        /* перед первым отсчётом — тишина или то, что уже прозвучало */
     v->stream_have = half - 1;
     v->cursor = half - 1;
   }
@@ -1633,11 +1636,12 @@ static int render_voice(d3s_engine *e, voice *v, int commit, int dry) {
     v->ear = v->cut_gain = 1;
     v->cut_seen = -1;
     v->asleep = !m->active;
-    v->drain = 0;
+    v->drain = v->held = 0;
     state = VOICE_PLAY;
     d3s_store(&v->state, state);
   } else {
     if (hold && v->ear <= 0) {                /* замер вместе со звуком в пути */
+      v->held = 1;
       if (stopping || cut >= 0) voice_done(v);
       return 0;
     }
@@ -1655,6 +1659,10 @@ static int render_voice(d3s_engine *e, voice *v, int commit, int dry) {
         d3s_spat_set_head(&v->spat, m->head, m->pick);
         d3s_spat_set_taps(&v->spat, m->taps, m->count, m->time);
       }
+    }
+    if (v->held) {                            /* за паузу всё могло сдвинуться */
+      v->held = 0;
+      d3s_spat_settle(&v->spat);
     }
   }
   m = &v->msg[v->front];
@@ -1744,7 +1752,6 @@ static void render_block(d3s_engine *e, int dry) {
   }
   for (i = 0; i < e->slot_count; i++) e->slots[i].has_input = 0;
   for (i = 0; i < e->voice_count; i++) fdn |= render_voice(e, &e->voices[i], commit, dry);
-  if (dry) return;
 
   for (i = 0; i < e->slot_count; i++) {
     slot *s = &e->slots[i];
@@ -1779,7 +1786,8 @@ static void render_block(d3s_engine *e, int dry) {
   ramp(l, n, e->master_level, master);
   ramp(r, n, e->master_level, master);
   e->master_level = master;
-  d3s_limiter_process(&e->limiter, l, r, n);
+  if (dry) d3s_limiter_init(&e->limiter, e->fs);               /* хвосты выше дозвучали молча */
+  else d3s_limiter_process(&e->limiter, l, r, n);
 }
 
 void d3s_engine_render(d3s_engine *e, float *out, uint32_t frames) {

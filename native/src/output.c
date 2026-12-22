@@ -8,10 +8,15 @@
 
 static float sinc_table[CUTOFFS][PHASES + 1][D3S_SINC_TAPS];
 static d3s_atomic_int sinc_ready;
+static d3s_atomic_int sinc_claimed;
 
 void d3s_sinc_init(void) {
   int k, p, i;
   if (d3s_load(&sinc_ready)) return;
+  if (d3s_add(&sinc_claimed, 1) != 1) {        /* таблицу уже считает другой поток */
+    while (!d3s_load(&sinc_ready)) d3s_sleep_ms(1);
+    return;
+  }
   for (k = 0; k < CUTOFFS; k++) {
     /* запас под спад фильтра; при исходной скорости срез у самого края */
     double cut = k ? pow(2, -k * 0.5) * 0.92 : 0.95;

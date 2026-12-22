@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(d3sound VERSION 0.1.0 LANGUAGES C)
+project(d3sound VERSION 0.2.0 LANGUAGES C)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(D3S_TOP ON)

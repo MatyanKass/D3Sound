@@ -27,7 +27,7 @@ static void kernel_parts(const d3s_fft *f, const float *l, const float *r, int n
 d3s_kernel *d3s_kernel_create(const d3s_conv_plan *p, const float *l, const float *r, int n) {
   int b = p->block, t = b * D3S_TAIL_RATIO;
   size_t hs, ts;
-  d3s_kernel *k = (d3s_kernel *)calloc(1, sizeof *k);
+  d3s_kernel *k = (d3s_kernel *)d3s_calloc(1, sizeof *k);
   if (!k) return NULL;
   if (n <= 0) return k;            /* пустая ИХ: тишина */
   n = D3S_MIN(n, (p->tail_parts + 2) * t);
@@ -35,8 +35,8 @@ d3s_kernel *d3s_kernel_create(const d3s_conv_plan *p, const float *l, const floa
   k->tail = D3S_MAX(0, (n - 2 * t + t - 1) / t);
   hs = (size_t)k->head * 2 * b;
   ts = (size_t)k->tail * 2 * t;
-  k->hr = (float *)calloc((hs + ts) * 2, sizeof(float));
-  if (!k->hr) { free(k); return NULL; }
+  k->hr = (float *)d3s_calloc((hs + ts) * 2, sizeof(float));
+  if (!k->hr) { d3s_free(k); return NULL; }
   k->hi = k->hr + hs;
   k->tr = k->hi + hs;
   k->ti = k->tr + ts;
@@ -47,8 +47,8 @@ d3s_kernel *d3s_kernel_create(const d3s_conv_plan *p, const float *l, const floa
 
 void d3s_kernel_free(d3s_kernel *k) {
   if (!k) return;
-  free(k->hr);
-  free(k);
+  d3s_free(k->hr);
+  d3s_free(k);
 }
 
 /* Через столько блоков тишины вся память свёртки — нули. */
@@ -60,7 +60,7 @@ int d3s_conv_init(d3s_convolver *c, const d3s_conv_plan *p, int phase, int fade_
   float *m;
   int i;
   memset(c, 0, sizeof *c);
-  m = c->memory = (float *)calloc(total, sizeof(float));
+  m = c->memory = (float *)d3s_calloc(total, sizeof(float));
   if (!m) return 0;
   c->plan = p;
   c->head_re = m; m += h * D3S_HEAD_PARTS;
@@ -86,7 +86,7 @@ int d3s_conv_init(d3s_convolver *c, const d3s_conv_plan *p, int phase, int fade_
 void d3s_conv_free(d3s_convolver *c) {
   d3s_kernel_free(c->kernel);
   d3s_kernel_free(c->next);
-  free(c->memory);
+  d3s_free(c->memory);
   memset(c, 0, sizeof *c);
 }
 

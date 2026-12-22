@@ -565,10 +565,51 @@ static void test_moving_crate(void) {
   d3s_engine_destroy(e);
 }
 
+/* Сплошная плита из треугольников; у граней спереди и сзади свои материалы. */
+static double slab_loss(const double (*slab)[2], const int (*mat)[2], int slabs, double from, double to) {
+  static const int face[6][4] = {{0, 2, 3, 1}, {4, 5, 7, 6}, {0, 4, 6, 2}, {1, 3, 7, 5}, {0, 1, 5, 4}, {2, 6, 7, 3}}, order[6] = {0, 1, 2, 0, 2, 3};
+  static float pos[4 * 12 * 9];
+  static int mats[4 * 12];
+  d3s_scene *s = d3s_scene_create();
+  d3s_mesh_desc m;
+  d3s_voice_info info;
+  double loss;
+  int b, f, k, n = 0;
+  for (b = 0; b < slabs; b++) for (f = 0; f < 6; f++) for (k = 0; k < 6; k++) {
+    const int c = face[f][order[k]];
+    pos[3 * n] = c & 1 ? 30.0f : -30.0f;
+    pos[3 * n + 1] = c & 2 ? 30.0f : -30.0f;
+    pos[3 * n + 2] = (float)slab[b][c & 4 ? 1 : 0];
+    mats[n / 3] = mat[b][f == 1];
+    n++;
+  }
+  memset(&m, 0, sizeof m);
+  m.positions = pos;
+  m.vertex_count = (uint32_t)n;
+  m.triangle_count = (uint32_t)n / 3;
+  m.materials = mats;
+  CHECK(d3s_scene_set_mesh(s, &m) == D3S_OK, "сетка");
+  loss = loss_between(s, v3(0.3, 0.2, from), v3(0.1, 0.4, to), &info);
+  d3s_scene_destroy(s);
+  return loss;
+}
+
+/* Кирпич снаружи и штукатурка внутри — одна стена; два приклеенных слоя — две. */
+static void test_faces(void) {
+  static const double one[1][2] = {{-0.1, 0.1}}, two[2][2] = {{-0.1, 0.1}, {0.1, 0.2}};
+  static const int brick[1][2] = {{D3S_MAT_BRICK, D3S_MAT_BRICK}}, mixed[1][2] = {{D3S_MAT_BRICK, D3S_MAT_PLASTER}};
+  static const int layers[2][2] = {{D3S_MAT_BRICK, D3S_MAT_BRICK}, {D3S_MAT_WOOD_PANEL, D3S_MAT_WOOD_PANEL}};
+  const double same = slab_loss(one, brick, 1, -3, 3), there = slab_loss(one, mixed, 1, -3, 3), back = slab_loss(one, mixed, 1, 3, -3);
+  const double both = slab_loss(two, layers, 2, -3, 3);
+  CHECK(fabs(there - same) < 8 && fabs(there - back) < 0.5, "кирпич %.1f дБ, кирпич со штукатуркой %.1f и %.1f", same, there, back);
+  CHECK(both > same + 3, "слой дерева прибавляет к кирпичу: %.1f против %.1f", both, same);
+}
+
 int main(void) {
   test_images();
   test_walls();
   test_stacked();
+  test_faces();
   test_edge();
   test_own_body();
   test_doppler();

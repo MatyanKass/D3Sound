@@ -112,6 +112,8 @@ int d3s_spat_chunks(double fs, double seconds, int block);
 void d3s_spat_set_head(d3s_spatializer *s, const d3s_hrtf *head, const d3s_head_pick pick[D3S_TAP_IMAGE]);
 /* time — игровые часы в секундах: по ним движение отличается от скачка. */
 void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count, double time);
+/* Сразу встать на заданные пути: голос был не слышен, и плавность только сдвинула бы тон. */
+void d3s_spat_settle(d3s_spatializer *s);
 /*
  * Прибавляет к l и r. in == NULL — источник молчит. l == NULL — идёт только
  * время, звук не считается. ending — источник кончился. Возвращает 0, когда

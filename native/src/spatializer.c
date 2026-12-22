@@ -11,6 +11,7 @@
 #define GUARD 8                    /* запас на длину ядра интерполяции */
 #define STIFFNESS 40.0             /* 1/с: выше — короче отставание, но слышнее кадры */
 #define MAX_RATE 0.5               /* тон меняется не больше чем в 0.5..1.5 раза */
+#define MAX_TURN 0.25              /* и ещё столько — от поворота головы */
 #define JUMP_RATE 0.15             /* 50 м/с с места: скорее телепорт, чем движение */
 #define JUMP_MIN_SECONDS 0.0015    /* меньше полуметра скачком не считается */
 #define MAX_LAG_SECONDS 0.04
@@ -208,6 +209,7 @@ static void still4(const float *D3S_RESTRICT x, float f, float *D3S_RESTRICT out
   for (i = 0; i < n; i++) out[i] += w0 * x[i] + w1 * x[i + 1] + w2 * x[i + 2] + w3 * x[i + 3];
 }
 
+/* шаг чтения не больше 1 + MAX_RATE + MAX_TURN < 2 */
 #define SPAN_MAX (D3S_CHUNK * 2 + 2 * GUARD)
 
 static void slide8(const float *D3S_RESTRICT x, float z, float dz, float *D3S_RESTRICT out, int n) {
@@ -331,6 +333,19 @@ void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count, doubl
   s->fresh = 0;
 }
 
+void d3s_spat_settle(d3s_spatializer *s) {
+  int i;
+  for (i = 0; i < D3S_TAPS; i++) {
+    d3s_tap_state *q = &s->taps[i];
+    if (!q->active) continue;
+    q->delay = q->goal;
+    q->side = q->side_goal;
+    q->rate = q->slope = 0;
+    q->jump = q->fade = q->ramp = 0;
+    memcpy(q->gain, q->target, sizeof q->gain);
+  }
+}
+
 /* Один отвод на отрезке n. out == NULL — двигать, но не читать. 1 — что-то прозвучало. */
 static int run_tap(d3s_spatializer *s, d3s_tap_state *q, int fine, float *const *out, int n) {
   const float part = q->ramp > n ? (float)n / (float)q->ramp : 1;
@@ -373,7 +388,8 @@ static int run_tap(d3s_spatializer *s, d3s_tap_state *q, int fine, float *const 
   }
   if (fabs(next - q->goal) < 1e-3 && fabs(rate) < 1e-7) { next = q->goal; rate = 0; }
   side0 = q->side;
-  side1 = side0 + (q->side_goal - side0) * part;
+  /* разница между ушами вместе с доплером не должна остановить чтение или обогнать буфер */
+  side1 = side0 + (float)d3s_clamp((double)(q->side_goal - side0) * part, -MAX_TURN * n, MAX_TURN * n);
 
   if (out && !q->fade) sound = read_head(s, from, next, side0, side1, q->gain, g1, fine, out, n);
   else if (out) {

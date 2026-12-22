@@ -166,6 +166,7 @@ static void test_head(void) {
     d3s_path p;
     d3s_tap t;
     memset(&p, 0, sizeof p);
+    p.dist = 1;
     for (k = 0; k < D3S_BANDS; k++) p.bands[k] = 1;
     d3s_head_orient(&h, f, up);
     memcpy(p.dir, f, sizeof f);

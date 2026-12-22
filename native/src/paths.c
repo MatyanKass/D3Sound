@@ -429,14 +429,27 @@ double d3s_head_shadow(int band, double toward, double back) {
   return amp(-rear_db[band] * D3S_MAX(0.0, back)) * amp(-d3s_shadow_db[band] * (1 - toward) / 2);
 }
 
+/* Внутри головы направление слабеет к центру: иначе звук, который игра держит
+   «в слушателе», от дрожи в миллиметр прыгал бы между ушами. */
+static double inner(const d3s_path *p, const d3s_head *h) {
+  return p->id == D3S_TAP_DIRECT ? D3S_MIN(1.0, p->dist / h->radius) : 1;
+}
+
 int d3s_measured_tap(const d3s_path *p, const d3s_head *h, double c, const d3s_hrtf *head, d3s_head_pick *pick, d3s_tap *t) {
   const double *m = h->basis, *v = p->dir;
-  double local[3], peak = 0;
+  const double near = inner(p, h);
+  double local[3], peak = 0, l;
   int b, e, k;
   memset(t->gain, 0, sizeof t->gain);
   for (b = 0; b < D3S_BANDS; b++) peak = D3S_MAX(peak, p->bands[b]);
   if (peak < 1e-6) return 0;
-  for (k = 0; k < 3; k++) local[k] = m[3 * k] * v[0] + m[3 * k + 1] * v[1] + m[3 * k + 2] * v[2];
+  for (k = 0; k < 3; k++) local[k] = near * (m[3 * k] * v[0] + m[3 * k + 1] * v[1] + m[3 * k + 2] * v[2]);
+  /* звук в голове или обход сразу с разных сторон: чем меньше направления, тем ближе к «прямо» */
+  l = sqrt(local[0] * local[0] + local[1] * local[1] + local[2] * local[2]);
+  local[2] -= D3S_MAX(0.0, 1 - l);
+  l = sqrt(local[0] * local[0] + local[1] * local[1] + local[2] * local[2]);
+  if (l < 1e-6) { local[2] = -1; l = 1; }
+  for (k = 0; k < 3; k++) local[k] /= l;
   d3s_hrtf_pick(head, local, pick);
   for (b = 0; b < D3S_BANDS; b++) for (e = 0; e < 2; e++) t->gain[e][group[b]] += (float)(p->bands[b] * weight[group[b]]);
   for (e = 0; e < 2; e++) t->delay[e] = (float)(p->delay + h->radius / c) + pick->delay[e];
@@ -446,10 +459,11 @@ int d3s_measured_tap(const d3s_path *p, const d3s_head *h, double c, const d3s_h
 }
 
 int d3s_binaural_tap(const d3s_path *p, const d3s_head *h, double c, d3s_tap *t) {
-  const double *m = h->basis, *v = p->dir;
-  double x = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
-  double y = d3s_clamp(m[3] * v[0] + m[4] * v[1] + m[5] * v[2], -1, 1);
-  double z = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
+  const double *m = h->basis;
+  const double k = inner(p, h), *v = p->dir;
+  double x = k * (m[0] * v[0] + m[1] * v[1] + m[2] * v[2]);
+  double y = d3s_clamp(k * (m[3] * v[0] + m[4] * v[1] + m[5] * v[2]), -1, 1);
+  double z = k * (m[6] * v[0] + m[7] * v[1] + m[8] * v[2]);
   double rear = D3S_MAX(0.0, z), peak = 0, itd, base = p->delay + h->radius / c;
   double g[2][3] = {{0, 0, 0}, {0, 0, 0}};
   int b, e;

@@ -347,23 +347,46 @@ static int crossing_before(const crossing *a, const crossing *b) {
   return a->t < b->t;
 }
 
+/*
+ * Стена — пара «вошёл и вышел» по одному материалу: приклеенные друг к другу
+ * слои считаются порознь. У дома снаружи кирпич, а внутри штукатурка: вход и
+ * выход, оставшиеся без пары, складываются в одну стену, даже если материалы
+ * разные. Её материал не зависит от того, с какой стороны источник.
+ */
 int d3s_mesh_crossings(const d3s_mesh *m, const double o[3], const double d[3], double limit, int *out, int cap) {
   crossing c[128];
-  int n = mesh_segment(m, o, d, limit, c, 128), walls = 0, depth = 0, i, j;
+  struct { double t; int surf, open, shut; } wall[128];
+  int n = mesh_segment(m, o, d, limit, c, 128), walls = 0, depth = 0, count = 0, i, j;
   for (i = 1; i < n; i++) {
     crossing x = c[i];
     for (j = i; j > 0 && crossing_before(&x, &c[j - 1]); j--) c[j] = c[j - 1];
     c[j] = x;
   }
   for (i = 0; i < n; i++) {
-    int wall = 0;
+    int start = 0;
     if (i && c[i].surf != c[i - 1].surf) depth = 0;
     /* диагональ четырёхугольника задета двумя треугольниками сразу */
     else if (i && c[i].enter == c[i - 1].enter && fabs(c[i].t - c[i - 1].t) < SAME_T) continue;
-    if (c[i].enter) wall = depth++ == 0;
-    else if (depth > 0) depth--;
-    else wall = 1;                 /* отрезок начался внутри стены или это лист без толщины */
-    if (wall && walls < cap) out[walls++] = c[i].surf;
+    if (c[i].enter) start = depth++ == 0;
+    else if (depth > 0) { if (!--depth) wall[walls - 1].open = 0; }
+    else start = 1;                /* отрезок начался внутри стены или это лист без толщины */
+    if (!start) continue;
+    wall[walls].t = c[i].t;
+    wall[walls].surf = c[i].surf;
+    wall[walls].open = c[i].enter;
+    wall[walls++].shut = !c[i].enter;
   }
-  return walls;
+  for (i = 0; i < walls; i++) {
+    int pair = -1;
+    if (!wall[i].shut) continue;
+    for (j = 0; j < walls; j++) {
+      if (wall[j].open && wall[j].surf >= 0 && wall[j].t < wall[i].t + SAME_T && (pair < 0 || wall[j].t > wall[pair].t)) pair = j;
+    }
+    if (pair < 0) continue;
+    wall[pair].open = 0;
+    wall[pair].surf = D3S_MIN(wall[pair].surf, wall[i].surf);
+    wall[i].surf = -1;
+  }
+  for (i = 0; i < walls && count < cap; i++) if (wall[i].surf >= 0) out[count++] = wall[i].surf;
+  return count;
 }
