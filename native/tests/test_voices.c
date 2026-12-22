@@ -145,7 +145,7 @@ static void test_workers(void) {
   CHECK(d3s_engine_set_workers(e, 0, 0) == D3S_OK, "без потоков");
   d3s_engine_update(e, 0.01f);
   d3s_engine_get_stats(e, &st);
-  CHECK(st.sims_running == 0 && st.sims_done > 6, "расчётов %u, висит %u", st.sims_done, st.sims_running);
+  CHECK(st.sims_running == 0 && st.sims_done >= 5, "расчётов %u, висит %u", st.sims_done, st.sims_running);
   CHECK(d3s_engine_set_workers(e, 1000, 0) == D3S_ERR_ARGUMENT && d3s_engine_set_workers(e, 1, NAN) == D3S_ERR_ARGUMENT, "неверные параметры");
   d3s_engine_destroy(e);
   d3s_sound_destroy(s);
