@@ -17,7 +17,7 @@ option(D3S_BUILD_EXAMPLES "Примеры и замер скорости" ${D3S_
 set(D3S_SANITIZE "" CACHE STRING "Санитайзеры, например address,undefined или thread")
 
 set(D3S_SOURCES
-  src/air.c src/convolver.c src/engine.c src/fft.c src/field.c src/materials.c src/mesh.c
+  src/air.c src/convolver.c src/engine.c src/fft.c src/field.c src/hrtf.c src/materials.c src/mesh.c
   src/output.c src/paths.c src/platform.c src/reverb.c src/scene.c src/spatializer.c)
 
 if(D3S_BUILD_SHARED)
@@ -73,7 +73,7 @@ endif()
 # Тестам нужны внутренние функции, поэтому они линкуются только со статической.
 if(D3S_BUILD_TESTS AND NOT D3S_BUILD_SHARED)
   enable_testing()
-  foreach(name golden dsp physics engine voices)
+  foreach(name golden dsp physics engine voices hrtf)
     add_executable(d3s_test_${name} tests/test_${name}.c)
     target_include_directories(d3s_test_${name} PRIVATE src tests)
     target_link_libraries(d3s_test_${name} PRIVATE d3sound)
@@ -81,6 +81,7 @@ if(D3S_BUILD_TESTS AND NOT D3S_BUILD_SHARED)
     if(MSVC)
       target_compile_options(d3s_test_${name} PRIVATE /utf-8)
     endif()
+    target_compile_definitions(d3s_test_${name} PRIVATE D3S_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/assets")
     add_test(NAME ${name} COMMAND d3s_test_${name})
   endforeach()
 endif()

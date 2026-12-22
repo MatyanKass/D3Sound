@@ -6,3 +6,6 @@ This product includes software developed by MatyanKass as part of the D3 series
 including commercial ones, must keep this NOTICE and credit the author.
 
 Third-party components and their licences are listed in THIRD_PARTY.md.
+
+native/assets/hrtf/sadie-d1-48k.bin is derived from the SADIE II database, subject D1 (KU100),
+Copyright 2018, University of York, Apache License 2.0. See native/assets/hrtf/SADIE-NOTICE.txt.

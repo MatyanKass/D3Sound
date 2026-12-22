@@ -84,6 +84,8 @@ enum {
 /* То, что игровой поток сообщает звуковому о голосе каждый кадр. */
 typedef struct voice_msg {
   d3s_tap taps[D3S_TAPS];
+  const d3s_hrtf *head;             /* NULL — расчётная голова */
+  d3s_head_pick pick[D3S_TAP_IMAGE];
   int count;
   int active;                       /* 0 — спать */
   int slot;                         /* -1 — поля нет */
@@ -195,6 +197,8 @@ struct d3s_engine {
   /* игровой поток */
   d3s_air air;
   int air_version;
+  d3s_hrtf *hrtf, **hrtfs;          /* нынешняя голова и все, что были: их может дочитывать звук */
+  int hrtf_count;
   double listener[3];               /* как задано игрой; head.pos — вынесенное из стены */
   int listener_group;
   d3s_head head;
@@ -420,6 +424,7 @@ d3s_config d3s_config_default(void) {
   c.max_voices = 256;
   c.active_voices = 64;
   c.reflection_voices = 16;
+  c.measured_voices = 32;
   c.reflection_order = 2;
   c.field_slots = 8;
   c.field_merge_radius = 1.5f;
@@ -504,7 +509,7 @@ d3s_result d3s_engine_create(const d3s_config *config, d3s_engine **out) {
 
   /* кроме считаемых голосов линии держат и те, что в этот миг затихают */
   lines = D3S_MIN(total, (int)c.active_voices * 2 + SPARE_VOICES);
-  if (!d3s_pool_init(&e->pool, lines * d3s_spat_chunks(e->fs, c.max_path_seconds, b))) goto no_memory;
+  if (!d3s_pool_init(&e->pool, lines * (d3s_spat_chunks(e->fs, c.max_path_seconds, b) + D3S_TAP_IMAGE))) goto no_memory;
   for (i = 0; i < total; i++) {
     e->voice_count = i + 1;
     if (!d3s_spat_init(&e->voices[i].spat, &e->pool, e->fs, c.max_path_seconds)) goto no_memory;
@@ -557,6 +562,8 @@ void d3s_engine_destroy(d3s_engine *e) {
     d3s_free(v->stream);
     d3s_spat_free(&v->spat);
   }
+  for (i = 0; i < e->hrtf_count; i++) d3s_hrtf_destroy(e->hrtfs[i]);
+  d3s_free(e->hrtfs);
   d3s_pool_free(&e->pool);
   d3s_conv_plan_free(&e->plan);
   d3s_fdn_free(&e->fdn);
@@ -572,6 +579,24 @@ void d3s_engine_destroy(d3s_engine *e) {
 /* ------------------------------------------------------------------ */
 /*  Настройки                                                          */
 /* ------------------------------------------------------------------ */
+
+d3s_result d3s_engine_set_hrtf(d3s_engine *e, d3s_hrtf *h) {
+  int i;
+  if (!e || (h && d3s_hrtf_rate(h) != e->fs)) return D3S_ERR_ARGUMENT;
+  for (i = 0; h && i < e->hrtf_count && e->hrtfs[i] != h; i++) {}
+  if (h && i == e->hrtf_count) {
+    d3s_hrtf **list = (d3s_hrtf **)d3s_alloc((size_t)(i + 1) * sizeof *list);
+    if (!list) return D3S_ERR_MEMORY;
+    if (i) memcpy(list, e->hrtfs, (size_t)i * sizeof *list);
+    d3s_free(e->hrtfs);
+    d3s_hrtf_keep(h);
+    list[i] = h;
+    e->hrtfs = list;
+    e->hrtf_count = i + 1;
+  }
+  e->hrtf = h;
+  return D3S_OK;
+}
 
 d3s_result d3s_engine_set_scene(d3s_engine *e, d3s_scene *s) {
   d3s_snapshot *n;
@@ -1271,7 +1296,7 @@ static double delay_shift(const d3s_engine *e, voice *v, double direct) {
   return v->frozen - direct;
 }
 
-static void update_voice(d3s_engine *e, voice *v, int reflections, float fdn_level, double dt) {
+static void update_voice(d3s_engine *e, voice *v, int reflections, int measured, float fdn_level, double dt) {
   voice_msg *m = &v->msg[v->back];
   double longest = 0;
   m->count = 0;
@@ -1281,6 +1306,8 @@ static void update_voice(d3s_engine *e, voice *v, int reflections, float fdn_lev
   m->pitch = v->p.pitch;
   m->field_gain = 0;
   m->fdn_gain = 0;
+  m->head = measured ? e->hrtf : NULL;
+  memset(m->pick, 0, sizeof m->pick);
   m->time = e->time;
 
   if (!v->p.flat) {
@@ -1311,7 +1338,9 @@ static void update_voice(d3s_engine *e, voice *v, int reflections, float fdn_lev
           d3s_directivity(v->p.directivity, v->forward, paths[i].emit, beam);
           for (b = 0; b < D3S_BANDS; b++) paths[i].bands[b] *= beam[b];
         }
-        if (!d3s_binaural_tap(&paths[i], &e->head, e->air.c, t)) continue;
+        if (m->head && paths[i].id < D3S_TAP_IMAGE) {
+          if (!d3s_measured_tap(&paths[i], &e->head, e->air.c, m->head, &m->pick[paths[i].id], t)) continue;
+        } else if (!d3s_binaural_tap(&paths[i], &e->head, e->air.c, t)) continue;
         for (b = 0; b < 2; b++) {
           t->delay[b] += (float)shift;
           longest = D3S_MAX(longest, t->delay[b]);
@@ -1338,7 +1367,7 @@ static void update_voice(d3s_engine *e, voice *v, int reflections, float fdn_lev
     v->info.field_slot = m->slot;
     longest = D3S_MIN(longest, (double)e->cfg.max_path_seconds);
     /* линия отпускает прошлое не сразу: запас убывает по куску за кадр */
-    v->chunks = D3S_MAX(v->active ? d3s_spat_chunks(e->fs, longest, e->block) : 0, v->chunks - 1);
+    v->chunks = D3S_MAX(v->active ? d3s_spat_chunks(e->fs, longest, e->block) + (m->head ? D3S_TAP_IMAGE : 0) : 0, v->chunks - 1);
   }
   m->tail = (float)longest;
 }
@@ -1353,7 +1382,7 @@ static void send_voice(d3s_engine *e, voice *v) {
 
 void d3s_engine_update(d3s_engine *e, float dt) {
   float fdn_level = 0;
-  int count, i, chunks = 0, reflecting = 0;
+  int count, i, chunks = 0, reflecting = 0, hearing = 0;
   if (!e) return;
   if (!(isfinite(dt) && dt > 0)) dt = 0;
   e->time += dt;
@@ -1373,8 +1402,10 @@ void d3s_engine_update(d3s_engine *e, float dt) {
   for (i = 0; i < count; i++) {
     voice *v = &e->voices[e->order[i].index];
     const int reflections = !v->p.flat && v->active && reflecting < (int)e->cfg.reflection_voices;
+    const int measured = e->hrtf && !v->p.flat && v->active && hearing < (int)e->cfg.measured_voices;
     reflecting += reflections;
-    update_voice(e, v, reflections, fdn_level, dt);
+    hearing += measured;
+    update_voice(e, v, reflections, measured, fdn_level, dt);
     chunks += v->chunks;
   }
   for (i = 0; i < e->voice_count; i++) {
@@ -1589,6 +1620,7 @@ static int render_voice(d3s_engine *e, voice *v, int commit, int dry) {
     v->front = d3s_swap(&v->box, v->front) & 3;
     m = &v->msg[v->front];
     d3s_spat_reset(&v->spat);
+    d3s_spat_set_head(&v->spat, m->head, m->pick);
     d3s_spat_set_taps(&v->spat, m->taps, m->count, m->time);
     v->cursor = v->consumed = 0;
     v->stream_have = v->stream_end = 0;
@@ -1619,7 +1651,10 @@ static int render_voice(d3s_engine *e, voice *v, int commit, int dry) {
         v->audio_slot = m->slot;
         d3s_spat_reset(&v->spat);
       }
-      if (m->active) d3s_spat_set_taps(&v->spat, m->taps, m->count, m->time);
+      if (m->active) {
+        d3s_spat_set_head(&v->spat, m->head, m->pick);
+        d3s_spat_set_taps(&v->spat, m->taps, m->count, m->time);
+      }
     }
   }
   m = &v->msg[v->front];

@@ -65,6 +65,19 @@ typedef struct d3s_tap_state {
   float gain[2][3], target[2][3];
 } d3s_tap_state;
 
+/*
+ * Свёртка одного пути с откликами ушей. Задержки ушей и усиления полос уже
+ * учтены отводом, поэтому фильтр без головы — единичный импульс, и переход
+ * между измеренной и расчётной головой не слышен. Память — кусок общего
+ * запаса: по 191 прошлому отсчёту и 192 коэффициента на ухо.
+ */
+typedef struct d3s_ear_filter {
+  int on, fresh, settled, tail, taps, warm;
+  int32_t chunk;
+  const d3s_hrtf *head;          /* NULL — единичный импульс */
+  d3s_head_pick pick;
+} d3s_ear_filter;
+
 typedef struct d3s_biquad { double x1, x2, y1, y2; } d3s_biquad;
 
 /*
@@ -85,6 +98,7 @@ typedef struct d3s_spatializer {
   float low, mid;                /* состояния однополюсников */
   float a_low, a_mid;
   d3s_tap_state taps[D3S_TAPS];
+  d3s_ear_filter ears[D3S_TAP_IMAGE];
   double notch_hz, notch_db, target_hz, target_db;
   d3s_biquad notch[2];
 } d3s_spatializer;
@@ -94,6 +108,8 @@ void d3s_spat_free(d3s_spatializer *s);
 void d3s_spat_reset(d3s_spatializer *s);
 /* Сколько кусков займёт голос, самый длинный путь которого — seconds. */
 int d3s_spat_chunks(double fs, double seconds, int block);
+/* Перед set_taps: чем слушать прямой звук и обход. head == NULL — расчётная голова. */
+void d3s_spat_set_head(d3s_spatializer *s, const d3s_hrtf *head, const d3s_head_pick pick[D3S_TAP_IMAGE]);
 /* time — игровые часы в секундах: по ним движение отличается от скачка. */
 void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count, double time);
 /*

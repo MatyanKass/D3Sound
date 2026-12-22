@@ -95,8 +95,16 @@ static void drop_chunks(d3s_spatializer *s, int64_t to) {
   }
 }
 
+static void ear_release(d3s_spatializer *s, d3s_ear_filter *f) {
+  if (f->on) s->pool->spare[s->pool->spare_count++] = f->chunk;
+  f->on = 0;
+}
+
 void d3s_spat_reset(d3s_spatializer *s) {
+  int i;
   drop_chunks(s, INT64_MAX);
+  for (i = 0; i < D3S_TAP_IMAGE; i++) ear_release(s, &s->ears[i]);
+  memset(s->ears, 0, sizeof s->ears);
   memset(s->taps, 0, sizeof s->taps);
   memset(s->notch, 0, sizeof s->notch);
   s->w = s->first = 0;
@@ -135,10 +143,10 @@ static void write_line(d3s_spatializer *s, const float *in, int n) {
   s->mid = mid;
 }
 
-/* Три полосы отрезка [from, from + n) в один сигнал; усиления идут по прямой.
+/* Три полосы отрезка [from, from + n) в один сигнал; усиления идут по прямой: g + dg * номер.
    0 — на отрезке нет ничего, кроме тишины. */
-static int mix_bands(const d3s_spatializer *s, int64_t from, int n, const float g0[3], const float g1[3], float *D3S_RESTRICT out) {
-  const float da = (g1[0] - g0[0]) / (float)n, db = (g1[1] - g0[1]) / (float)n, dc = (g1[2] - g0[2]) / (float)n;
+static int mix_bands(const d3s_spatializer *s, int64_t from, int n, const float g0[3], const float dg[3], float *D3S_RESTRICT out) {
+  const float da = dg[0], db = dg[1], dc = dg[2];
   int done = 0, sound = 0;
   while (done < n) {
     const int64_t at = from + done;
@@ -253,7 +261,14 @@ static int read_head(const d3s_spatializer *s, double d0, double d1, float s0, f
     const double f = p0 - base;
     const int still = fabs(step - 1) < 1e-7;
     const int pairs = still ? n : (int)(f + step * (n - 1)) + 2;
-    if (!mix_bands(s, (int64_t)base - before, pairs + length - 1, g0[e], g1[e], x)) continue;
+    float start[3], slope[3];
+    int b;
+    /* усиление нужно к тому мигу, когда отсчёт прозвучит, иначе на стыке блоков ступенька */
+    for (b = 0; b < 3; b++) {
+      slope[b] = (g1[e][b] - g0[e][b]) / (float)(step * n);
+      start[b] = g0[e][b] - slope[b] * (float)(before + f);
+    }
+    if (!mix_bands(s, (int64_t)base - before, pairs + length - 1, start, slope, x)) continue;
     sound = 1;
     if (!still) moving(x, f, step, fine, out[e], n);
     else if (fine) still8(x, (float)(f - 0.5), out[e], n);
@@ -288,6 +303,7 @@ void d3s_spat_set_taps(d3s_spatializer *s, const d3s_tap *taps, int count, doubl
     for (e = 0; e < 2; e++) for (b = 0; b < 3; b++) q->target[e][b] = t->gain[e][b];
     q->side_goal = (float)side;
     if (!q->active) {
+      if (t->id < D3S_TAP_IMAGE) s->ears[t->id].fresh = 1;
       memset(q->gain, 0, sizeof q->gain);
       /* атаку нового голоса глушить нельзя; путь, появившийся позже, вводится плавно */
       if (s->fresh) memcpy(q->gain, q->target, sizeof q->gain);
@@ -378,6 +394,119 @@ static int run_tap(d3s_spatializer *s, d3s_tap_state *q, int fine, float *const 
   return sound;
 }
 
+/* ---------------- измеренная голова ---------------- */
+
+#define EAR_PAST (D3S_HEAD_TAPS - 1)
+typedef char ear_fits_in_chunk[2 * (EAR_PAST + D3S_HEAD_TAPS) <= 3 * D3S_CHUNK ? 1 : -1];
+
+void d3s_spat_set_head(d3s_spatializer *s, const d3s_hrtf *head, const d3s_head_pick pick[D3S_TAP_IMAGE]) {
+  int i, k;
+  for (i = 0; i < D3S_TAP_IMAGE; i++) {
+    d3s_ear_filter *f = &s->ears[i];
+    const d3s_hrtf *h = head && pick[i].weight[0] + pick[i].weight[1] + pick[i].weight[2] > 0 ? head : NULL;
+    int same = h == f->head;
+    for (k = 0; same && h && k < 3; k++) same = pick[i].node[k] == f->pick.node[k] && pick[i].weight[k] == f->pick.weight[k];
+    if (same) continue;
+    f->head = h;
+    if (h) { f->pick = pick[i]; f->taps = d3s_hrtf_taps(h); }   /* длина зависит только от частоты движка */
+    f->settled = 0;
+  }
+}
+
+static void ear_target(const d3s_ear_filter *f, int ear, float *out) {
+  int n = 0;
+  if (f->head) {
+    n = d3s_hrtf_taps(f->head);
+    d3s_hrtf_mix(f->head, &f->pick, ear, out);
+  }
+  memset(out + n, 0, (size_t)(D3S_HEAD_TAPS - n) * sizeof(float));
+  if (!f->head) out[0] = 1;
+}
+
+/* out[i] = сумма h[k] * x[i - k]; у x есть прошлое. */
+static void fir(const float *D3S_RESTRICT x, const float *D3S_RESTRICT h, int taps, float *D3S_RESTRICT out, int n) {
+  int i, k;
+  memset(out, 0, (size_t)n * sizeof(float));
+  for (k = 0; k < taps; k += 8) {
+    const float *D3S_RESTRICT a = x - k - 7, *D3S_RESTRICT c = h + k;
+    for (i = 0; i < n; i++) {
+      out[i] += c[7] * a[i] + c[6] * a[i + 1] + c[5] * a[i + 2] + c[4] * a[i + 3]
+              + c[3] * a[i + 4] + c[2] * a[i + 5] + c[1] * a[i + 6] + c[0] * a[i + 7];
+    }
+  }
+}
+
+/* Прямой звук или обход: отвод, а за ним отклики ушей. */
+static int run_near(d3s_spatializer *s, int id, float *const *out, int n) {
+  d3s_tap_state *q = &s->taps[id];
+  d3s_ear_filter *f = &s->ears[id];
+  float line[2][EAR_PAST + D3S_CHUNK], next[D3S_HEAD_TAPS], a[D3S_CHUNK], b[D3S_CHUNK];
+  float *past, *coef, *ear[2];
+  const float part = q->ramp > n ? (float)n / (float)q->ramp : 1;
+  int e, i, sound;
+
+  if (!out) {                                  /* не слышно: начать потом заново */
+    f->fresh = 1;
+    sound = run_tap(s, q, 1, NULL, n);
+    if (!q->active) ear_release(s, f);
+    return sound;
+  }
+  if (!f->on && f->head && s->pool->spare_count) {
+    f->chunk = s->pool->spare[--s->pool->spare_count];
+    f->on = 1;
+    f->warm = f->taps;                         /* сперва накопить прошлое */
+    f->tail = 0;
+    memset(chunk_data(s->pool, f->chunk), 0, 3 * D3S_CHUNK * sizeof(float));
+    coef = chunk_data(s->pool, f->chunk) + 2 * EAR_PAST;
+    coef[0] = coef[D3S_HEAD_TAPS] = 1;         /* до сих пор голова была расчётной */
+    f->settled = 0;
+  }
+  if (!f->on) { f->fresh = 0; return run_tap(s, q, 1, out, n); }
+
+  past = chunk_data(s->pool, f->chunk);
+  coef = past + 2 * EAR_PAST;
+  if (f->fresh) {
+    memset(past, 0, 2 * EAR_PAST * sizeof(float));
+    for (e = 0; e < 2; e++) ear_target(f, e, coef + e * D3S_HEAD_TAPS);
+    f->fresh = 0;
+    f->settled = 1;
+    f->tail = f->warm = 0;
+  }
+  for (e = 0; e < 2; e++) {
+    memcpy(line[e], past + e * EAR_PAST, EAR_PAST * sizeof(float));
+    memset(line[e] + EAR_PAST, 0, (size_t)n * sizeof(float));
+    ear[e] = line[e] + EAR_PAST;
+  }
+  sound = run_tap(s, q, 1, ear, n);
+  f->tail = sound ? D3S_HEAD_TAPS : f->tail - n;
+  for (e = 0; e < 2; e++) memcpy(past + e * EAR_PAST, line[e] + n, EAR_PAST * sizeof(float));
+  if (f->warm > 0) {
+    f->warm -= n;
+    if (sound) for (e = 0; e < 2; e++) for (i = 0; i < n; i++) out[e][i] += ear[e][i];
+    if (!q->active) ear_release(s, f);
+    return sound;
+  }
+  for (e = 0; e < 2; e++) {
+    float *c = coef + e * D3S_HEAD_TAPS;
+    if (!f->settled) ear_target(f, e, next);
+    if (sound || f->tail > 0) {
+      fir(ear[e], c, f->taps, a, n);
+      if (f->settled) for (i = 0; i < n; i++) out[e][i] += a[i];
+      else {
+        /* отклик идёт к новому по прямой вместе с усилениями */
+        const float step = part / (float)n;
+        fir(ear[e], next, f->taps, b, n);
+        for (i = 0; i < n; i++) out[e][i] += a[i] + step * (float)i * (b[i] - a[i]);
+      }
+    }
+    if (!f->settled) for (i = 0; i < D3S_HEAD_TAPS; i++) c[i] = part < 1 ? c[i] + part * (next[i] - c[i]) : next[i];
+  }
+  sound |= f->tail > 0;
+  if (part >= 1) f->settled = 1;
+  if (!q->active || (f->settled && !f->head)) ear_release(s, f);
+  return sound;
+}
+
 /* Peaking EQ (RBJ), отрицательное усиление — вырез. */
 static void notch_process(d3s_spatializer *s, float *const ear[2], int n) {
   double A = pow(10, s->notch_db / 40), w = 2 * D3S_PI * D3S_MIN(s->notch_hz, s->fs * 0.45) / s->fs;
@@ -398,13 +527,13 @@ static void notch_process(d3s_spatializer *s, float *const ear[2], int n) {
 
 int d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, int n, int ending) {
   float near_l[D3S_MAX_BLOCK], near_r[D3S_MAX_BLOCK];
-  const double kn = 1 - pow(0.75, n / 128.0);
+  /* вырез меняется раз в блок, а когда включается или пропадает — мелкими шагами */
+  const int hop = fabs(s->target_db - s->notch_db) > 0.3 ? D3S_MIN(8, n) : n;
+  const double kn = 1 - pow(0.75, hop / 128.0);
   double oldest = 0, keep;
   int at, m, t, e, i, sound = 0;
 
   if (ending && s->end < 0) s->end = s->w;
-  s->notch_hz += (s->target_hz - s->notch_hz) * kn;
-  s->notch_db += (s->target_db - s->notch_db) * kn;
   if (l) {
     memset(near_l, 0, (size_t)n * sizeof(float));
     memset(near_r, 0, (size_t)n * sizeof(float));
@@ -419,7 +548,9 @@ int d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, in
     if (l) write_line(s, in ? in + at : NULL, m);
     for (t = 0; t < D3S_TAPS; t++) {
       const int fine = t < D3S_TAP_IMAGE;
-      if (s->taps[t].active) sound |= run_tap(s, &s->taps[t], fine, !l ? NULL : fine ? direct : rest, m) && fine;
+      if (!s->taps[t].active) continue;
+      if (fine) sound |= run_near(s, t, l ? direct : NULL, m);
+      else run_tap(s, &s->taps[t], 0, l ? rest : NULL, m);
     }
     s->w += m;
   }
@@ -427,9 +558,22 @@ int d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, in
   if (sound || fabs(s->notch[0].y1) + fabs(s->notch[1].y1) > 1e-9) {
     float *const ear[2] = {near_l, near_r}, *const out[2] = {l, r};
     if (l) {
-      if (s->notch_db < -0.2) notch_process(s, ear, n);
+      for (at = 0; at < n; at += hop) {
+        float *const part[2] = {near_l + at, near_r + at};
+        s->notch_hz += (s->target_hz - s->notch_hz) * kn;
+        s->notch_db += (s->target_db - s->notch_db) * kn;
+        if (s->notch_db < -0.01) notch_process(s, part, hop);
+        else for (e = 0; e < 2; e++) {         /* вырез включится на ходу: память держим свежей */
+          d3s_biquad *q = &s->notch[e];
+          q->x1 = q->y1 = part[e][hop - 1];
+          q->x2 = q->y2 = part[e][hop - 2];
+        }
+      }
       for (e = 0; e < 2; e++) for (i = 0; i < n; i++) out[e][i] += ear[e][i];
     }
+  } else {
+    s->notch_hz = s->target_hz;
+    s->notch_db = s->target_db;
   }
 
   for (t = 0; t < D3S_TAPS; t++) {
@@ -438,6 +582,7 @@ int d3s_spat_process(d3s_spatializer *s, const float *in, float *l, float *r, in
     oldest = D3S_MAX(oldest, D3S_MAX(q->delay, q->goal) + fabsf(q->side) + fabsf(q->side_goal));
     if (q->fade) oldest = D3S_MAX(oldest, q->old_delay + fabsf(q->old_side));
   }
+  for (t = 0; t < D3S_TAP_IMAGE; t++) if (s->ears[t].head || s->ears[t].on) { oldest += D3S_HEAD_TAPS; break; }
   keep = (double)s->w - oldest - GUARD;
   if (s->end >= 0 && keep >= (double)s->end) return 0;
   if (!ending) keep -= D3S_SLACK_SECONDS * s->fs;

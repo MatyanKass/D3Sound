@@ -234,6 +234,29 @@ typedef struct d3s_tap {
 
 /* 0 — путь неслышим и отвод не нужен */
 int d3s_binaural_tap(const d3s_path *p, const d3s_head *h, double c, d3s_tap *out);
+/* Амплитуда у уха расчётной головы. toward — косинус к этому уху, back — назад. */
+double d3s_head_shadow(int band, double toward, double back);
+
+/* ---------------- измеренная голова ---------------- */
+
+#define D3S_HEAD_TAPS 192        /* отсчётов отклика самое большее */
+
+/* Где в наборе лежит направление: три точки и их доли. Нулевые доли — головы нет. */
+typedef struct d3s_head_pick {
+  int node[3];
+  float weight[3];
+  float delay[2];                /* с, левое и правое ухо относительно середины головы */
+} d3s_head_pick;
+
+void d3s_hrtf_keep(d3s_hrtf *h);
+int d3s_hrtf_taps(const d3s_hrtf *h);
+double d3s_hrtf_rate(const d3s_hrtf *h);
+/* dir — единичный, в осях головы: вправо, вверх, назад. */
+void d3s_hrtf_pick(const d3s_hrtf *h, const double dir[3], d3s_head_pick *out);
+/* Отклик уха, d3s_hrtf_taps отсчётов. */
+void d3s_hrtf_mix(const d3s_hrtf *h, const d3s_head_pick *p, int ear, float *D3S_RESTRICT out);
+/* То же, что d3s_binaural_tap, но тень и высоту даст отклик, а не усиления. */
+int d3s_measured_tap(const d3s_path *p, const d3s_head *h, double c, const d3s_hrtf *head, d3s_head_pick *pick, d3s_tap *out);
 double d3s_woodworth(double x, double radius, double c);   /* ITD, с; x — косинус угла к оси ушей, + справа */
 
 /* ---------------- поле ---------------- */

@@ -421,9 +421,31 @@ double d3s_woodworth(double x, double radius, double c) {
   return x < 0 ? -itd : itd;
 }
 
+/* Семь полос пути → три полосы линии задержки. */
+static const int group[D3S_BANDS] = {0, 0, 1, 1, 1, 2, 2};
+static const double weight[3] = {1.0 / 2, 1.0 / 3, 1.0 / 2};
+
+double d3s_head_shadow(int band, double toward, double back) {
+  return amp(-rear_db[band] * D3S_MAX(0.0, back)) * amp(-d3s_shadow_db[band] * (1 - toward) / 2);
+}
+
+int d3s_measured_tap(const d3s_path *p, const d3s_head *h, double c, const d3s_hrtf *head, d3s_head_pick *pick, d3s_tap *t) {
+  const double *m = h->basis, *v = p->dir;
+  double local[3], peak = 0;
+  int b, e, k;
+  memset(t->gain, 0, sizeof t->gain);
+  for (b = 0; b < D3S_BANDS; b++) peak = D3S_MAX(peak, p->bands[b]);
+  if (peak < 1e-6) return 0;
+  for (k = 0; k < 3; k++) local[k] = m[3 * k] * v[0] + m[3 * k + 1] * v[1] + m[3 * k + 2] * v[2];
+  d3s_hrtf_pick(head, local, pick);
+  for (b = 0; b < D3S_BANDS; b++) for (e = 0; e < 2; e++) t->gain[e][group[b]] += (float)(p->bands[b] * weight[group[b]]);
+  for (e = 0; e < 2; e++) t->delay[e] = (float)(p->delay + h->radius / c) + pick->delay[e];
+  t->id = p->id;
+  t->notch_hz = t->notch_db = 0;
+  return 1;
+}
+
 int d3s_binaural_tap(const d3s_path *p, const d3s_head *h, double c, d3s_tap *t) {
-  static const int group[D3S_BANDS] = {0, 0, 1, 1, 1, 2, 2};
-  static const double weight[3] = {1.0 / 2, 1.0 / 3, 1.0 / 2};
   const double *m = h->basis, *v = p->dir;
   double x = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
   double y = d3s_clamp(m[3] * v[0] + m[4] * v[1] + m[5] * v[2], -1, 1);

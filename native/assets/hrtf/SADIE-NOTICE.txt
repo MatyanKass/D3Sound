@@ -1,0 +1,22 @@
+SADIE II D1 / KU100 measured HRIR profile
+Copyright 2018, University of York.
+Licensed under Apache License 2.0; see SADIE-APACHE-2.0.txt.
+
+Original data: D1_48K_24bit_256tap_FIR_SOFA.sofa
+https://sofacoustics.org/data/database/sadie/D1_48K_24bit_256tap_FIR_SOFA.sofa
+Project: https://www.york.ac.uk/sadie-project/database.html
+Publication: https://doi.org/10.3390/app8112029
+
+Modified for D3SoundMC on 2026-10-15 using tools/import_sofa.py:
+1024 original measured directions selected from 8802 records, including both
+poles. Original angles and all 256 raw samples per ear retained (float32);
+SOFA left-handed azimuth mapped to D3's rightward azimuth, ears identified by
+receiver coordinates. No angular averaging, per-ear trimming, normalization,
+or time/sample-rate resampling was performed for this 48 kHz zero-delay file.
+Measured elevations span -90 to +90 degrees. Runtime interpolation and causal
+delay alignment are performed by Hrir.java, not baked into this raw asset.
+See sadie-d1-48k.json for source SHA-256, selected record indices and processing.
+
+Original metadata identifies a KU100 dummy head and diffuse-field equalized,
+low-frequency extended, windowed, approximately linear-phase responses.
+This is a generic measured profile, not a measurement of the player's ears.
