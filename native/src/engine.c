@@ -236,6 +236,9 @@ struct d3s_engine {
   d3s_atomic_int commit;            /* голоса этой и прежних партий могут начинать */
   d3s_atomic_int master, mix_reverb;   /* биты float */
   struct { double delays[D3S_FDN_LINES], rt60, predelay; } fdn_msg[3];
+  int fdn_scene, fdn_measured;     /* для какой сцены и места измерено помещение */
+  double fdn_at[3];
+  float fdn_kept;
   d3s_atomic_int fdn_box;
   int fdn_back;
 
@@ -1120,6 +1123,7 @@ static float update_fdn(d3s_engine *e) {
       + (2 - s->surfaces[s->floor].reflect[2] - s->surfaces[s->ceiling].reflect[2]) * w * d;
     rt = 0.161 * V / D3S_MAX(1e-3, A);
   } else if (s->mesh || s->solid_count) {
+    if (e->fdn_measured && e->scene_version == e->fdn_scene && dist2(e->head.pos, e->fdn_at) < 0.01) return e->fdn_kept;
     /* уровень: средний пробег и поглощение — пробными лучами из головы */
     double sum = 0, loss = 0;
     int hits = 0;
@@ -1134,6 +1138,10 @@ static float update_fdn(d3s_engine *e) {
       sum += hit.t;
       loss += 1 - s->surfaces[hit.surf].reflect[2];
     }
+    e->fdn_scene = e->scene_version;
+    e->fdn_measured = 1;
+    memcpy(e->fdn_at, e->head.pos, sizeof e->fdn_at);
+    e->fdn_kept = 0;
     if (hits < 8) return 0;
     mfp = sum / hits * 1.1;          /* расстояние до стен → средний пробег */
     /* открытые направления — это полное поглощение */
@@ -1152,7 +1160,7 @@ static float update_fdn(d3s_engine *e) {
   e->fdn_msg[e->fdn_back].rt60 = d3s_clamp(rt, 0.06, 12);
   e->fdn_msg[e->fdn_back].predelay = D3S_MAX(1.0, mfp / e->air.c * 0.5 * e->fs);
   e->fdn_back = d3s_swap(&e->fdn_box, e->fdn_back | 4) & 3;
-  return (float)level;
+  return e->fdn_kept = (float)level;
 }
 
 /* ---------------- преграды одного голоса ---------------- */
@@ -1528,13 +1536,15 @@ static float glide(const d3s_engine *e, float from, float to) {
 /* 1 — голос звучал в FDN. dry — время идёт, а звук не нужен. */
 static int render_voice(d3s_engine *e, voice *v, int commit, int dry) {
   const int n = e->block;
-  const bus *u = &e->buses[v->p.bus];
+  const bus *u;
   const voice_msg *m;
   const float cut = bits_float(d3s_load(&v->cut));
-  const int stopping = d3s_load(&v->stop), hold = d3s_load(&v->paused) || u->hold;
-  int state = d3s_load(&v->state), silent, alive = 1, fdn = 0;
+  const int stopping = d3s_load(&v->stop);
+  int state = d3s_load(&v->state), hold, silent, alive = 1, fdn = 0;
   float k0, k1, *l = e->left, *r = e->right, *in = NULL;
   if (state < VOICE_START || state > VOICE_DRAIN) return 0;
+  u = &e->buses[v->p.bus];                    /* параметры видны только после состояния */
+  hold = d3s_load(&v->paused) || u->hold;
 
   if (state == VOICE_START) {
     if ((int32_t)((uint32_t)v->batch - (uint32_t)commit) > 0) return 0;

@@ -209,6 +209,9 @@ static void test_scenes(void) {
       }
       for (k = 0; k < 16; k++) {
         double tol = 4.5 * g_scenes[i].dev[k] * sqrt(2.0 / G_SEEDS);
+        /* щель у закрытой двери ловит единицы лучей из тысяч: ниже -30 дБ от открытой
+           двери результат случаен (на 60000 лучах JS и C сходятся) */
+        if (k >= 2 && k < 9) tol = D3S_MAX(tol, 5e-5);
         CHECK_NEAR(mean[k], g_scenes[i].mean[k], tol, 0.01, "%s: поле, величина %d: %g / %g (допуск %g)", name, k, mean[k], g_scenes[i].mean[k], tol);
       }
     }

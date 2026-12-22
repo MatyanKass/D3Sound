@@ -73,7 +73,7 @@ endif()
 # Тестам нужны внутренние функции, поэтому они линкуются только со статической.
 if(D3S_BUILD_TESTS AND NOT D3S_BUILD_SHARED)
   enable_testing()
-  foreach(name golden dsp engine)
+  foreach(name golden dsp physics engine voices)
     add_executable(d3s_test_${name} tests/test_${name}.c)
     target_include_directories(d3s_test_${name} PRIVATE src tests)
     target_link_libraries(d3s_test_${name} PRIVATE d3sound)

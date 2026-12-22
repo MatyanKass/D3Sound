@@ -1,0 +1,41 @@
+name: native
+
+on:
+  push:
+    paths: ['native/**', '.github/workflows/native.yml']
+  pull_request:
+    paths: ['native/**', '.github/workflows/native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows MSVC, os: windows-latest }
+          - { name: Linux x64, os: ubuntu-24.04 }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS, os: macos-latest }
+          - { name: 'Linux, ASAN и UBSAN', os: ubuntu-24.04, args: '-DD3S_SANITIZE=address,undefined' }
+          - { name: 'Linux, TSAN', os: ubuntu-24.04, args: '-DD3S_SANITIZE=thread' }
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.args }}
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure --timeout 600
+      # библиотека для игр: собирается ли DLL/SO
+      - run: cmake -S native -B shared -DD3S_BUILD_SHARED=ON -DCMAKE_BUILD_TYPE=Release
+        if: ${{ !matrix.args }}
+      - run: cmake --build shared --config Release --parallel 4
+        if: ${{ !matrix.args }}

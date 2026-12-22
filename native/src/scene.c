@@ -4,7 +4,7 @@
  */
 #include "acoustics.h"
 
-#define EPS 1e-4
+#define EPS D3S_TOUCH
 
 struct d3s_scene {
   int has_room;
@@ -102,6 +102,7 @@ d3s_result d3s_scene_set_room(d3s_scene *s, const d3s_room *r) {
     d3s_mesh_release(s->mesh);
     s->mesh = NULL;
   }
+  if (!r) { d3s_mesh_release(s->mesh); s->mesh = NULL; }    /* NULL убирает любую геометрию */
   s->has_room = r != NULL;
   rebuilt(s);
   return D3S_OK;
@@ -113,8 +114,8 @@ d3s_result d3s_scene_set_mesh(d3s_scene *s, const d3s_mesh_desc *desc) {
   if (desc) {
     d3s_result r = d3s_mesh_build(desc, s->surface_count, &m);
     if (r != D3S_OK) return r;
-    s->has_room = 0;
   }
+  s->has_room = 0;
   d3s_mesh_release(s->mesh);
   s->mesh = m;
   rebuilt(s);
@@ -570,6 +571,7 @@ int d3s_occluded(const d3s_snapshot *s, const d3s_ignore *g, const double a[3], 
 }
 
 #define BURIED 0.3
+#define ON_SURFACE 0.002
 
 void d3s_unbury(const d3s_snapshot *s, const double p[3], double out[3]) {
   int i, k, back = 0;
@@ -583,6 +585,16 @@ void d3s_unbury(const d3s_snapshot *s, const double p[3], double out[3]) {
     return;
   }
   if (!s->mesh) return;
+  /* шаги и попадания лежат ровно на поверхности: отходим на её лицевую сторону */
+  for (i = 0; i < 6; i++) {
+    double o[3], d[3] = {0, 0, 0};
+    d3s_hit h;
+    d[i / 2] = i & 1 ? -1 : 1;
+    for (k = 0; k < 3; k++) o[k] = p[k] - d[k] * ON_SURFACE;
+    if (!d3s_mesh_trace(s->mesh, o, d, 2 * ON_SURFACE, &h)) continue;
+    for (k = 0; k < 3; k++) out[k] += h.n[k] * (h.back ? -1 : 1) * 0.01;
+    return;
+  }
   /* в толще стены и под землёй видна только изнанка; выходим к ближайшей */
   for (i = 0; i < 14; i++) {
     double d[3];
@@ -607,7 +619,7 @@ int d3s_scene_raycast(d3s_scene *s, d3s_vec3 origin, d3s_vec3 direction, float m
   o[0] = origin.x; o[1] = origin.y; o[2] = origin.z;
   v[0] = direction.x; v[1] = direction.y; v[2] = direction.z;
   if (!snap || !(d3s_segment(zero, v, d) > 0)) return 0;
-  if (!d3s_trace(snap, NULL, o, d, &h) || h.t > max_distance) return 0;
+  if (!d3s_trace(snap, NULL, o, d, &h) || !(h.t <= max_distance)) return 0;
   if (hit) {
     hit->distance = (float)h.t;
     hit->normal.x = (float)h.n[0]; hit->normal.y = (float)h.n[1]; hit->normal.z = (float)h.n[2];

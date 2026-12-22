@@ -153,21 +153,23 @@ export function simulate(scene, S, L, c, airDb, opts = {}) {
             && !occludedFast(scene, qx, qy, qz, L[0], L[1], L[2], shadowHit)) {
           const inv = inv0
           const tx = vx * inv, ty = vy * inv, tz = vz * inv
-          let cosN = tx * hit.nx + ty * hit.ny + tz * hit.nz
-          if (cosN < 0) cosN = -cosN
-          const det = cosN * receiverR2 / (dLP * dLP)
-          const bin = (arrival / binSec) | 0
-          let sum = 0
-          for (let b = 0; b < B; b++) {
-            const dE = e[b] * det * Math.pow(airPerMeter[b], dLP)
-            energy[b * nBins + bin] += dE
-            sum += dE
+          // нормаль смотрит навстречу лучу: за стену энергия не уходит
+          const cosN = tx * hit.nx + ty * hit.ny + tz * hit.nz
+          if (cosN > 0) {
+            const det = cosN * receiverR2 / (dLP * dLP)
+            const bin = (arrival / binSec) | 0
+            let sum = 0
+            for (let b = 0; b < B; b++) {
+              const dE = e[b] * det * Math.pow(airPerMeter[b], dLP)
+              energy[b * nBins + bin] += dE
+              sum += dE
+            }
+            dirX[bin] -= tx * sum
+            dirY[bin] -= ty * sum
+            dirZ[bin] -= tz * sum
+            binEnergy[bin] += sum
+            deposits++
           }
-          dirX[bin] -= tx * sum
-          dirY[bin] -= ty * sum
-          dirZ[bin] -= tz * sum
-          binEnergy[bin] += sum
-          deposits++
         }
       }
 

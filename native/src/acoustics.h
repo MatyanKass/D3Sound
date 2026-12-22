@@ -13,6 +13,9 @@
 #define D3S_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define D3S_MAX(a, b) ((a) > (b) ? (a) : (b))
 
+/* Ближе этого луч не видит поверхность, от которой отразился. */
+#define D3S_TOUCH 1e-7
+
 static inline double d3s_clamp(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 static inline double d3s_db_amp(double db) { return pow(10.0, db / 20.0); }
 

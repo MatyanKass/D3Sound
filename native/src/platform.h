@@ -13,6 +13,9 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  undef near                     /* макросы времён 16 бит мешают обычным именам */
+#  undef far
+#  undef small
 #else
 #  include <pthread.h>
 #endif

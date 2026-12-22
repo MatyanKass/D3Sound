@@ -2,7 +2,9 @@
 #include "acoustics.h"
 
 #define LEAF_SIZE 4
-#define STACK_SIZE 96      /* дерево делится пополам: глубина не больше ~32 */
+#define BINS 16
+#define DEEP 32            /* глубже делим поровну: глубина не больше 32 + log2(n) */
+#define STACK_SIZE 96
 
 typedef struct {
   const float *bounds;
@@ -11,31 +13,88 @@ typedef struct {
   int node_count;
 } builder;
 
-/* Частичная сортировка (nth_element) по одной оси. */
-static void partial_sort(const builder *b, int from, int to, int nth, int axis) {
-  int left = from, right = to - 1;
-  int *o = b->order;
-  const float *c = b->bounds + axis;
-#define MIDDLE(i) (c[(size_t)(i) * 6] + c[(size_t)(i) * 6 + 3])
-  while (left < right) {
-    float pivot = MIDDLE(o[left + (right - left) / 2]);
-    int i = left, j = right;
-    while (i <= j) {
-      while (MIDDLE(o[i]) < pivot) i++;
-      while (MIDDLE(o[j]) > pivot) j--;
-      if (i <= j) { int t = o[i]; o[i] = o[j]; o[j] = t; i++; j--; }
-    }
-    if (nth <= j) right = j;
-    else if (nth >= i) left = i;
-    else break;
+typedef struct { float lo[3], hi[3]; int n; } bin;
+
+static void bin_clear(bin *b) {
+  int k;
+  for (k = 0; k < 3; k++) { b->lo[k] = INFINITY; b->hi[k] = -INFINITY; }
+  b->n = 0;
+}
+
+static void bin_add(bin *b, const float *lo, const float *hi, int n) {
+  int k;
+  for (k = 0; k < 3; k++) {
+    if (lo[k] < b->lo[k]) b->lo[k] = lo[k];
+    if (hi[k] > b->hi[k]) b->hi[k] = hi[k];
   }
+  b->n += n;
+}
+
+static float bin_cost(const bin *b) {
+  const float x = b->hi[0] - b->lo[0], y = b->hi[1] - b->lo[1], z = b->hi[2] - b->lo[2];
+  return b->n ? (x * y + y * z + z * x) * (float)b->n : 0;
+}
+
+/*
+ * Разрез, при котором лучу в среднем меньше работы: цена половины — площадь её
+ * ящика на число предметов. Центры раскладываются по 16 корзинам на каждой оси.
+ */
+static int split(builder *b, int from, int to) {
+  float lo[3], hi[3], best = INFINITY;
+  int axis = -1, at = 0, i, j, k;
+  bin bins[3][BINS];
+#define MIDDLE(i, k) (b->bounds[(size_t)(i) * 6 + (size_t)(k)] * 0.5f + b->bounds[(size_t)(i) * 6 + (size_t)(k) + 3] * 0.5f)
+#define BIN(i, k) D3S_MIN(BINS - 1, (int)((MIDDLE(i, k) - lo[k]) * scale[k]))
+  float scale[3];
+  for (k = 0; k < 3; k++) { lo[k] = INFINITY; hi[k] = -INFINITY; }
+  for (i = from; i < to; i++) for (k = 0; k < 3; k++) {
+    const float m = MIDDLE(b->order[i], k);
+    if (m < lo[k]) lo[k] = m;
+    if (m > hi[k]) hi[k] = m;
+  }
+  for (k = 0; k < 3; k++) {
+    scale[k] = hi[k] > lo[k] ? BINS / (hi[k] - lo[k]) : 0;
+    if (!(scale[k] < 1e30f)) scale[k] = 0;
+    for (j = 0; j < BINS; j++) bin_clear(&bins[k][j]);
+  }
+  for (i = from; i < to; i++) {
+    const int o = b->order[i];
+    const float *t = b->bounds + (size_t)o * 6;
+    for (k = 0; k < 3; k++) if (scale[k] > 0) bin_add(&bins[k][BIN(o, k)], t, t + 3, 1);
+  }
+  for (k = 0; k < 3; k++) {
+    float right[BINS];
+    bin side;
+    if (!(scale[k] > 0)) continue;
+    bin_clear(&side);
+    for (j = BINS - 1; j > 0; j--) {
+      bin_add(&side, bins[k][j].lo, bins[k][j].hi, bins[k][j].n);
+      right[j] = side.n ? bin_cost(&side) : INFINITY;
+    }
+    bin_clear(&side);
+    for (j = 1; j < BINS; j++) {
+      float cost;
+      bin_add(&side, bins[k][j - 1].lo, bins[k][j - 1].hi, bins[k][j - 1].n);
+      if (!side.n) continue;
+      cost = bin_cost(&side) + right[j];
+      if (cost < best) { best = cost; axis = k; at = j; }
+    }
+  }
+  if (axis < 0) return from + (to - from) / 2;       /* все центры в одной точке */
+  for (i = from, j = to - 1; i <= j;) {
+    const int o = b->order[i];
+    if (BIN(o, axis) < at) i++;
+    else { b->order[i] = b->order[j]; b->order[j--] = o; }
+  }
+  return i;
+#undef BIN
 #undef MIDDLE
 }
 
-static int build_node(builder *b, int from, int to) {
-  int index = b->node_count++, i, k, n = to - from, axis, mid, right;
+static int build_node(builder *b, int from, int to, int depth) {
+  const int index = b->node_count++, n = to - from;
+  int i, k, mid, right;
   d3s_node *node = &b->nodes[index];
-  float ex, ey, ez;
   for (k = 0; k < 3; k++) { node->bmin[k] = INFINITY; node->bmax[k] = -INFINITY; }
   for (i = from; i < to; i++) {
     const float *t = b->bounds + (size_t)b->order[i] * 6;
@@ -45,15 +104,11 @@ static int build_node(builder *b, int from, int to) {
     }
   }
   if (n <= LEAF_SIZE) { node->first = from; node->count = n; return index; }
-  ex = node->bmax[0] - node->bmin[0];
-  ey = node->bmax[1] - node->bmin[1];
-  ez = node->bmax[2] - node->bmin[2];
-  axis = ex > ey ? (ex > ez ? 0 : 2) : (ey > ez ? 1 : 2);
-  mid = from + n / 2;
-  partial_sort(b, from, to, mid, axis);
+  mid = depth < DEEP ? split(b, from, to) : from + n / 2;
+  if (mid <= from || mid >= to) mid = from + n / 2;
   node->count = 0;
-  build_node(b, from, mid);
-  right = build_node(b, mid, to);
+  build_node(b, from, mid, depth + 1);
+  right = build_node(b, mid, to, depth + 1);
   b->nodes[index].first = right;
   return index;
 }
@@ -66,7 +121,7 @@ int d3s_bvh_build(const float *bounds, int n, d3s_node *nodes, int *order) {
   b.order = order;
   b.nodes = nodes;
   b.node_count = 0;
-  if (n > 0) build_node(&b, 0, n);
+  if (n > 0) build_node(&b, 0, n, 0);
   return b.node_count;
 }
 
@@ -139,6 +194,10 @@ d3s_result d3s_mesh_build(const d3s_mesh_desc *d, int material_count, d3s_mesh *
     m->normals[(size_t)i * 3 + 2] = (float)(nz / l);
   }
   m->count = (int)n;
+  {                                          /* место выделялось под худший случай */
+    d3s_node *tight = (d3s_node *)d3s_alloc((size_t)m->node_count * sizeof *tight);
+    if (tight) { memcpy(tight, m->nodes, (size_t)m->node_count * sizeof *tight); d3s_free(m->nodes); m->nodes = tight; }
+  }
   m->refs.v = 1;
   *out = m;
   m = NULL;
@@ -179,7 +238,7 @@ static inline double tri_hit(const float *v, const double o[3], const double d[3
   double pz = d[0] * e2y - d[1] * e2x;
   double det = e1x * px + e1y * py + e1z * pz;
   double inv, tx, ty, tz, u, qx, qy, qz, w, t;
-  if (det > -1e-9 && det < 1e-9) return -1;
+  if (det == 0) return -1;                   /* в долях размера не сравниваем: бывают и мелкие сетки */
   inv = 1 / det;
   tx = o[0] - ax; ty = o[1] - ay; tz = o[2] - az;
   u = (tx * px + ty * py + tz * pz) * inv;
@@ -190,7 +249,7 @@ static inline double tri_hit(const float *v, const double o[3], const double d[3
   w = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
   if (w < -1e-6 || u + w > 1 + 1e-6) return -1;
   t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-  return t > 1e-4 && t < tmax ? t : -1;
+  return t > D3S_TOUCH && t < tmax ? t : -1;
 }
 
 static void inverse_dir(const double d[3], double inv[3]) {

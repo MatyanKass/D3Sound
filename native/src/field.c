@@ -63,6 +63,21 @@ void d3s_field_free(d3s_field *f) {
   memset(f, 0, sizeof *f);
 }
 
+/* Спад по самому полю: ушедшее в небо средними потерями на стенах не описать. */
+static double open_decay(const d3s_field *f, int band) {
+  const double *e = f->energy + (size_t)band * f->bins;
+  double total = 0, left;
+  int i, from = -1;
+  for (i = 0; i < f->bins; i++) total += e[i];
+  if (total <= 0) return 0;
+  for (i = 0, left = total; i < f->bins; i++) {
+    if (from < 0 && left <= total * 0.31622776601683794) from = i;
+    if (left <= total * 0.0031622776601683794) return (i - from) * f->bin_sec * 3;
+    left -= e[i];
+  }
+  return 0;
+}
+
 d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double S[3], const double L[3],
                         const d3s_air *air, const d3s_sim_params *p, const d3s_atomic_int *cancel, d3s_field *f) {
   const int rays = D3S_MAX(16, p->rays);
@@ -71,7 +86,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double
   double loss_db[B8] = {0}, alpha_db[B8] = {0};
   double travel = 0, rot_a, rot_b, cb, sb;
   d3s_rng rng;
-  int i, b, k;
+  int i, b, k, escaped = 0;
 
   memset(f, 0, sizeof *f);
   f->bin_sec = p->bin_ms / 1000;
@@ -111,7 +126,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double
       d3s_hit hit;
       double at[3], to[3], reach, arrival;
       float seg, total = 0, spread = 0;
-      if (!d3s_trace(s, g, pos, d, &hit)) break;
+      if (!d3s_trace(s, g, pos, d, &hit)) { escaped++; break; }
       f->bounces++;
       dist += hit.t;
       if (dist / c > p->seconds) break;
@@ -127,13 +142,14 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double
 
       /* «диффузный дождь»: после отражения энергия уходит по Ламберту (cosθ/π),
          приёмник виден под телесным углом πr²/d² — отсюда доля cosθ·r²/d² */
+      reach = d3s_segment(at, L, to);
+      arrival = (dist + reach) / c;
       if (bounce >= p->min_order) {
-        reach = d3s_segment(at, L, to);
-        arrival = (dist + reach) / c;
-        if (reach > 0.08 && arrival < p->seconds
+        /* нормаль смотрит туда, откуда пришёл луч: за стену энергия не уходит */
+        const double cosn = to[0] * hit.n[0] + to[1] * hit.n[1] + to[2] * hit.n[2];
+        if (cosn > 0 && reach > 0.08 && arrival < p->seconds
             && total * receiver2 / (reach * reach) > p->energy_floor * 0.02
             && !d3s_occluded(s, g, at, L)) {
-          double cosn = fabs(to[0] * hit.n[0] + to[1] * hit.n[1] + to[2] * hit.n[2]);
           float det = (float)(cosn * receiver2 / (reach * reach)), r = (float)reach, got[B8];
           int bin = D3S_MIN(f->bins - 1, (int)(arrival / f->bin_sec));
           double sum = 0;
@@ -162,7 +178,7 @@ d3s_result d3s_simulate(const d3s_snapshot *s, const d3s_ignore *g, const double
     double rate = travel > 0 ? loss_db[b] / travel : 0;
     f->rt60[b] = rate > 0.5 ? D3S_MIN(20.0, 60 / rate) : 20;
   }
-  if (!f->bounces) for (b = 0; b < D3S_BANDS; b++) f->rt60[b] = 0;   /* открытое пространство */
+  if (escaped * 20 > rays) for (b = 0; b < D3S_BANDS; b++) f->rt60[b] = open_decay(f, b);   /* помещение открыто */
   f->avg_bounces = (double)f->bounces / rays;
   f->mean_free_path = f->bounces ? travel * c / (double)f->bounces : 0;
   return D3S_OK;
