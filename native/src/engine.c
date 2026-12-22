@@ -316,6 +316,48 @@ static void job_submit(d3s_engine *e, job *j) {
   d3s_cond_signal(&e->wake);
 }
 
+/* Рабочие доделывают начатое; что осталось в очереди, ждёт новых рабочих. */
+static void stop_workers(d3s_engine *e) {
+  int i;
+  if (!e->threads) return;
+  d3s_mutex_lock(&e->lock);
+  e->quit = 1;
+  d3s_mutex_unlock(&e->lock);
+  d3s_cond_broadcast(&e->wake);
+  for (i = 0; i < e->thread_count; i++) d3s_thread_join(&e->threads[i]);
+  d3s_free(e->threads);
+  e->threads = NULL;
+  e->thread_count = e->quit = 0;
+}
+
+d3s_result d3s_engine_set_workers(d3s_engine *e, uint32_t threads, float budget_ms) {
+  d3s_result result = D3S_OK;
+  if (!e || threads > 64 || !(budget_ms >= 0) || !isfinite(budget_ms)) return D3S_ERR_ARGUMENT;
+  stop_workers(e);
+  e->cfg.sim_budget_ms = budget_ms;
+  if (budget_ms == 0) e->ray_scale = 1;
+  if (threads && e->slot_count) {
+    if (!e->lock_ready) {
+      if (d3s_mutex_init(&e->lock)) return D3S_ERR_THREAD;
+      if (d3s_cond_init(&e->wake)) { d3s_mutex_destroy(&e->lock); return D3S_ERR_THREAD; }
+      e->lock_ready = 1;
+    }
+    e->threads = (d3s_thread *)d3s_calloc(threads, sizeof *e->threads);
+    if (!e->threads) result = D3S_ERR_MEMORY;
+    while (result == D3S_OK && e->thread_count < (int)threads) {
+      if (d3s_thread_start(&e->threads[e->thread_count], worker, e)) result = D3S_ERR_THREAD;
+      else e->thread_count++;
+    }
+    if (result != D3S_OK) stop_workers(e);
+  }
+  if (!e->thread_count) {                     /* без рабочих очередь разбирать некому */
+    job *j = e->queue_head;
+    e->queue_head = e->queue_tail = NULL;
+    while (j) { job *next = j->next; job_run(e, j); j = next; }
+  }
+  return result;
+}
+
 /* Забрать готовые расчёты и отдать ИХ звуковому потоку. */
 static void collect_jobs(d3s_engine *e) {
   int i;
@@ -478,16 +520,9 @@ d3s_result d3s_engine_create(const d3s_config *config, d3s_engine **out) {
     if (!e->slots[i].input) goto no_memory;
   }
 
-  if (c.worker_threads && c.field_slots) {
-    if (d3s_mutex_init(&e->lock)) { d3s_engine_destroy(e); return D3S_ERR_THREAD; }
-    if (d3s_cond_init(&e->wake)) { d3s_mutex_destroy(&e->lock); d3s_engine_destroy(e); return D3S_ERR_THREAD; }
-    e->lock_ready = 1;
-    e->threads = (d3s_thread *)d3s_calloc(c.worker_threads, sizeof *e->threads);
-    if (!e->threads) goto no_memory;
-    for (i = 0; i < (int)c.worker_threads; i++) {
-      if (d3s_thread_start(&e->threads[i], worker, e)) { d3s_engine_destroy(e); return D3S_ERR_THREAD; }
-      e->thread_count = i + 1;
-    }
+  if (c.worker_threads) {
+    const d3s_result r = d3s_engine_set_workers(e, c.worker_threads, c.sim_budget_ms);
+    if (r != D3S_OK) { d3s_engine_destroy(e); return r; }
   }
   *out = e;
   return D3S_OK;
@@ -501,16 +536,11 @@ void d3s_engine_destroy(d3s_engine *e) {
   int i;
   if (!e) return;
   for (i = 0; i < e->slot_count; i++) d3s_store(&e->slots[i].job.cancel, 1);
+  stop_workers(e);
   if (e->lock_ready) {
-    d3s_mutex_lock(&e->lock);
-    e->quit = 1;
-    d3s_mutex_unlock(&e->lock);
-    d3s_cond_broadcast(&e->wake);
-    for (i = 0; i < e->thread_count; i++) d3s_thread_join(&e->threads[i]);
     d3s_cond_destroy(&e->wake);
     d3s_mutex_destroy(&e->lock);
   }
-  d3s_free(e->threads);
   for (i = 0; i < e->slot_count; i++) {
     slot *s = &e->slots[i];
     d3s_snapshot_release(s->job.scene);
@@ -817,7 +847,13 @@ d3s_result d3s_voice_get_info(const d3s_engine *e, d3s_voice id, d3s_voice_info 
 }
 
 int d3s_engine_poll_event(d3s_engine *e, d3s_event *out) {
-  if (!e || !out || !e->event_count) return 0;
+  int i;
+  if (!e || !out) return 0;
+  /* отзвучавшие после последнего update */
+  for (i = 0; i < e->voice_count && !e->event_count; i++) {
+    if (d3s_load(&e->voices[i].state) == VOICE_DONE) voice_finish(e, &e->voices[i]);
+  }
+  if (!e->event_count) return 0;
   *out = e->events[e->event_r];
   e->event_r = (e->event_r + 1) % e->event_cap;
   e->event_count--;

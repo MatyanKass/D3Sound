@@ -123,6 +123,35 @@ static void test_burst(void) {
   d3s_engine_destroy(e);
 }
 
+/* Число потоков меняется на ходу; расчёты из очереди не теряются. */
+static void test_workers(void) {
+  static const uint32_t threads[6] = {3, 0, 1, 4, 0, 2};
+  static float out[STEP * 2];
+  d3s_config c = d3s_config_default();
+  d3s_scene *room = d3s_scene_create();
+  d3s_room r = {8, 9, 3, D3S_MAT_BRICK, D3S_MAT_PARQUET, D3S_MAT_PLASTER};
+  d3s_sound *s = tone_at(300, 4800, FS, 1);
+  d3s_engine *e = NULL;
+  d3s_stats st;
+  int i, k, f;
+  c.worker_threads = 0;
+  CHECK(d3s_scene_set_room(room, &r) == D3S_OK && d3s_engine_create(&c, &e) == D3S_OK, "движок");
+  d3s_engine_set_scene(e, room);
+  for (i = 0; i < 6; i++) { d3s_voice_params p = at(s, i - 3.0, 1); p.position.x = (float)i - 2.5f; p.position.y = 1; d3s_voice_play(e, &p); }
+  for (k = 0; k < 6; k++) {
+    CHECK(d3s_engine_set_workers(e, threads[k], threads[k] ? 50.0f : 0.0f) == D3S_OK, "потоков %u", threads[k]);
+    for (f = 0; f < 5; f++) { d3s_engine_update(e, 0.7f); d3s_engine_render(e, out, STEP); }
+  }
+  CHECK(d3s_engine_set_workers(e, 0, 0) == D3S_OK, "без потоков");
+  d3s_engine_update(e, 0.01f);
+  d3s_engine_get_stats(e, &st);
+  CHECK(st.sims_running == 0 && st.sims_done > 6, "расчётов %u, висит %u", st.sims_done, st.sims_running);
+  CHECK(d3s_engine_set_workers(e, 1000, 0) == D3S_ERR_ARGUMENT && d3s_engine_set_workers(e, 1, NAN) == D3S_ERR_ARGUMENT, "неверные параметры");
+  d3s_engine_destroy(e);
+  d3s_sound_destroy(s);
+  d3s_scene_destroy(room);
+}
+
 static void test_fade(void) {
   static float out[60 * STEP * 2];
   d3s_engine *e = make(4, 4);
@@ -512,6 +541,7 @@ static void test_memory(void) {
 int main(void) {
   test_events();
   test_burst();
+  test_workers();
   test_fade();
   test_buses();
   test_sleeping();

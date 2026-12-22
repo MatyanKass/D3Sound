@@ -253,6 +253,12 @@ D3S_API d3s_result d3s_engine_create(const d3s_config *config, d3s_engine **out)
 D3S_API void d3s_engine_destroy(d3s_engine *e);
 
 /*
+ * Сменить число потоков, считающих поле, и бюджет одного расчёта на ходу.
+ * 0 и 0 — расчёт прямо в update и результат, не зависящий от скорости машины.
+ */
+D3S_API d3s_result d3s_engine_set_workers(d3s_engine *e, uint32_t threads, float budget_ms);
+
+/*
  * Звуковой поток: заполнить out чередующимся стерео, frames кадров (любое число).
  * out == NULL — прокрутить время без звука: голоса идут и кончаются в те же
  * моменты, но почти ничего не считается. Для игры без звукового устройства.
@@ -367,7 +373,7 @@ typedef enum d3s_end_reason {
 typedef struct d3s_event { d3s_voice voice; d3s_end_reason reason; uint64_t user; } d3s_event;
 /*
  * Ровно одно событие на голос, когда отзвучало всё, кроме реверберации.
- * Возвращает 1, пока события есть. Появляются в d3s_engine_update.
+ * Возвращает 1, пока события есть.
  */
 D3S_API int d3s_engine_poll_event(d3s_engine *e, d3s_event *out);
 
